@@ -2,12 +2,13 @@ package main
 
 import (
 	"archive/tar"
-	"context"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -64,7 +65,6 @@ func buildTestTarGz(t *testing.T, entries []struct {
 }
 
 func TestSanitizeVaultNameUTF8AndReserved(t *testing.T) {
-	// 50 CJK chars = 150 UTF-8 bytes; truncation must stay valid UTF-8 and <= 128 bytes
 	longCJK := strings.Repeat("笔", 50)
 	sanitized := SanitizeVaultName(longCJK)
 	if !utf8.ValidString(sanitized) {
@@ -74,13 +74,11 @@ func TestSanitizeVaultNameUTF8AndReserved(t *testing.T) {
 		t.Fatalf("unexpected byte length %d for sanitized CJK vault name", len(sanitized))
 	}
 
-	// Trailing dot after truncation must be trimmed
 	withDot := strings.Repeat("a", 127) + ".vault"
 	if s := SanitizeVaultName(withDot); strings.HasSuffix(s, ".") {
 		t.Fatalf("trailing dot survived truncation: %q", s)
 	}
 
-	// Windows reserved device names
 	if s := SanitizeVaultName("CON"); s == "CON" {
 		t.Fatalf("expected reserved name CON to be prefixed, got %q", s)
 	}
@@ -106,10 +104,9 @@ func TestValidateTarPathSecurity(t *testing.T) {
 	}
 }
 
-func TestExtractTarGzSafeValidAndSecurity(t *testing.T) {
+func TestExtractTarGzSafeValidPermissionsAndSecurity(t *testing.T) {
 	ctx := context.Background()
 
-	// Valid archive with Unicode Chinese paths and nested folders
 	validArchive := buildTestTarGz(t, []struct {
 		name     string
 		typeflag byte
@@ -128,12 +125,31 @@ func TestExtractTarGzSafeValidAndSecurity(t *testing.T) {
 	if stats.FilesExtracted != 2 {
 		t.Fatalf("expected 2 files, got %d", stats.FilesExtracted)
 	}
-	content, err := os.ReadFile(filepath.Join(dest, "日记", "2026年", "测试笔记.md"))
+	notePath := filepath.Join(dest, "日记", "2026年", "测试笔记.md")
+	content, err := os.ReadFile(notePath)
 	if err != nil || string(content) != "# 标题\n内容" {
 		t.Fatalf("unexpected extracted content: %q, err=%v", string(content), err)
 	}
 
-	// Duplicate entry must fail (O_EXCL prevents silent overwrite)
+	// Security regression (HIGH-5): extracted plaintext files & dirs must be private (0600 / 0700) on POSIX
+	if runtime.GOOS != "windows" {
+		fInfo, err := os.Stat(notePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fInfo.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("plaintext backup file has overly broad permissions: %04o (want 0600)", fInfo.Mode().Perm())
+		}
+		dInfo, err := os.Stat(filepath.Join(dest, "日记"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dInfo.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("plaintext backup dir has overly broad permissions: %04o (want 0700)", dInfo.Mode().Perm())
+		}
+	}
+
+	// Duplicate entry must fail (O_EXCL)
 	dupArchive := buildTestTarGz(t, []struct {
 		name     string
 		typeflag byte
@@ -210,22 +226,21 @@ func TestExtractTarGzSafeValidAndSecurity(t *testing.T) {
 func TestPublishSnapshotMonotonicSuffixAndBackwardClock(t *testing.T) {
 	backupDir := t.TempDir()
 	vaultDir := filepath.Join(backupDir, "MyVault")
-	if err := os.MkdirAll(filepath.Join(vaultDir, "custom-keep-folder"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(vaultDir, "custom-keep-folder"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
 	makeExtracted := func(marker string) string {
 		ext := filepath.Join(vaultDir, ".tmp-"+marker)
-		if err := os.MkdirAll(ext, 0o755); err != nil {
+		if err := os.MkdirAll(ext, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(ext, "note.md"), []byte(marker), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(ext, "note.md"), []byte(marker), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		return ext
 	}
 
-	// Regression test (C1): 5 backups in the SAME second with maxSnapshots=1 must NEVER delete the new snapshot!
 	fixedTime := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
 	for i := 1; i <= 5; i++ {
 		marker := fmt.Sprintf("backup-%d", i)
@@ -244,7 +259,6 @@ func TestPublishSnapshotMonotonicSuffixAndBackwardClock(t *testing.T) {
 		}
 	}
 
-	// Regression test (C1 DST/backward clock): backup with timestamp 30 minutes EARLIER must survive and replace older
 	earlierTime := fixedTime.Add(-30 * time.Minute)
 	name, pruned, err := PublishSnapshot(backupDir, "MyVault", makeExtracted("after-clock-jump"), 1, earlierTime)
 	if err != nil {
@@ -260,7 +274,6 @@ func TestPublishSnapshotMonotonicSuffixAndBackwardClock(t *testing.T) {
 		t.Fatalf("snapshot after backward clock jump missing: %q err=%v", string(got), err)
 	}
 
-	// Custom folder must still exist
 	if _, err := os.Stat(filepath.Join(vaultDir, "custom-keep-folder")); err != nil {
 		t.Fatalf("custom folder should not be pruned: %v", err)
 	}

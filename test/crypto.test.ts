@@ -9,7 +9,7 @@ import {
   getCachedCryptoEngine,
 } from "../src/crypto.ts";
 
-test("CryptoEngine async/sync parity, AES-256-GCM round-trip, and cache zeroization", async () => {
+test("CryptoEngine async/sync parity, clone isolation against zeroization, and zeroize guard", async () => {
   const syncEngine = CryptoEngine.createSync("test-secret-password-2026");
   const asyncEngine = await CryptoEngine.create("test-secret-password-2026");
 
@@ -29,25 +29,35 @@ test("CryptoEngine async/sync parity, AES-256-GCM round-trip, and cache zeroizat
   const decrypted = decryptAESGCM(key, sealed, aad);
   assert.deepEqual(decrypted, plaintext);
 
-  // Wrong AAD must throw
   assert.throws(() => {
     decryptAESGCM(key, sealed, Buffer.from("chunk:session_vector_01:1", "utf8"));
   });
 
-  // Tampered tag must throw
   const tampered = Buffer.from(sealed);
   tampered[tampered.length - 1] ^= 0xff;
   assert.throws(() => {
     decryptAESGCM(key, tampered, aad);
   });
 
-  // Concurrent cache deduplication & zeroization on clear
+  // Security regression (H-1 / HIGH-4): clearing cache or switching passwords MUST NOT zeroize an in-use caller engine!
   clearCachedCryptoEngine();
-  const [c1, c2] = await Promise.all([
-    getCachedCryptoEngine("cache-pass-1"),
-    getCachedCryptoEngine("cache-pass-1"),
-  ]);
-  assert.equal(c1, c2);
+  const activeEngine = await getCachedCryptoEngine("active-backup-password");
+  const snapshotMasterKey = Buffer.from(activeEngine.masterKey);
+
+  // Switch password / clear cache while activeEngine is still in use
+  const otherEngine = await getCachedCryptoEngine("different-test-password");
   clearCachedCryptoEngine();
-  assert.equal(c1.masterKey.every((b) => b === 0), true);
+
+  assert.equal(activeEngine.isZeroized, false);
+  assert.deepEqual(activeEngine.masterKey, snapshotMasterKey);
+
+  // Explicit zeroize marks instance unusable and throws on subsequent use
+  activeEngine.zeroize();
+  otherEngine.zeroize();
+  assert.equal(activeEngine.isZeroized, true);
+  assert.throws(() => activeEngine.deriveSessionKey(salt, sessionId), /zeroized/i);
+  assert.throws(() => activeEngine.masterKey, /zeroized/i);
+
+  syncEngine.zeroize();
+  asyncEngine.zeroize();
 });

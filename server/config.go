@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"strconv"
@@ -12,7 +13,8 @@ import (
 )
 
 const (
-	ServerVersion = "1.0.0"
+	ServerVersion     = "1.0.0"
+	MinPasswordLength = 8
 	// MaxConfigurableMB caps archive/extracted byte limits safely below math.MaxInt64.
 	MaxConfigurableMB = 1024 * 1024 // 1 TiB
 )
@@ -96,7 +98,7 @@ func LoadConfig(args []string) (*Config, error) {
 	var passwordFile string
 
 	fs.StringVar(&cfg.Addr, "addr", envOrDefault("OEB_ADDR", ":8765"), "Listen address (env: OEB_ADDR)")
-	fs.StringVar(&cfg.Password, "password", os.Getenv("OEB_PASSWORD"), "Shared encryption password (env: OEB_PASSWORD)")
+	fs.StringVar(&cfg.Password, "password", os.Getenv("OEB_PASSWORD"), "Shared encryption password (prefer -password-file or OEB_PASSWORD_FILE)")
 	fs.StringVar(&passwordFile, "password-file", strings.TrimSpace(os.Getenv("OEB_PASSWORD_FILE")), "Path to file containing shared password (env: OEB_PASSWORD_FILE)")
 	fs.StringVar(&cfg.BackupDir, "backup-dir", envOrDefault("OEB_BACKUP_DIR", "./backups"), "Directory to store plaintext snapshots (env: OEB_BACKUP_DIR)")
 	fs.IntVar(&cfg.MaxSnapshots, "max-snapshots", 10, "Max snapshots to retain per vault, 0 for unlimited (env: OEB_MAX_SNAPSHOTS)")
@@ -121,7 +123,6 @@ func LoadConfig(args []string) (*Config, error) {
 		explicit[f.Name] = true
 	})
 
-	// Apply strictly parsed environment variables for flags not explicitly passed on CLI.
 	if !explicit["max-snapshots"] {
 		v, err := parseEnvInt("OEB_MAX_SNAPSHOTS", cfg.MaxSnapshots)
 		if err != nil {
@@ -172,16 +173,29 @@ func LoadConfig(args []string) (*Config, error) {
 		cfg.MaxStagingMB = v
 	}
 
-	// Explicit -password and -password-file are mutually exclusive; explicit -password wins over OEB_PASSWORD_FILE.
 	if explicit["password"] && explicit["password-file"] {
 		return nil, errors.New("cannot specify both -password and -password-file")
 	}
+	if explicit["password"] {
+		log.Printf("[security] warning: passing -password on the CLI exposes it in process listings; prefer -password-file or OEB_PASSWORD_FILE")
+	}
 	if passwordFile != "" && !explicit["password"] {
+		info, err := os.Lstat(passwordFile)
+		if err != nil {
+			return nil, fmt.Errorf("stat password file: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("password-file must be a regular file")
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			log.Printf("[security] warning: password file %q has overly broad permissions (%04o); recommend chmod 600", passwordFile, info.Mode().Perm())
+		}
 		raw, err := os.ReadFile(passwordFile)
 		if err != nil {
 			return nil, fmt.Errorf("read password file: %w", err)
 		}
 		cfg.Password = strings.TrimRight(string(raw), "\r\n")
+		clear(raw)
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -195,7 +209,13 @@ func (c *Config) Validate() error {
 		return errors.New("addr must not be empty")
 	}
 	if c.Password == "" {
-		return errors.New("password is required (use -password, -password-file, OEB_PASSWORD, or OEB_PASSWORD_FILE)")
+		return errors.New("password is required (use -password-file, OEB_PASSWORD_FILE, OEB_PASSWORD, or -password)")
+	}
+	if len(c.Password) < MinPasswordLength {
+		return fmt.Errorf("password must be at least %d characters long", MinPasswordLength)
+	}
+	if len(c.Password) < 12 {
+		log.Printf("[security] warning: password length is %d; strongly recommend >= 16 random characters", len(c.Password))
 	}
 	if strings.TrimSpace(c.BackupDir) == "" {
 		return errors.New("backup-dir is required")

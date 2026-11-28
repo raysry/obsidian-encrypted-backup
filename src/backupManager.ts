@@ -2,11 +2,16 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { BackupClient, BackupClientError } from "./client.ts";
+import { BackupClient, BackupClientError, normalizeServerBaseUrl } from "./client.ts";
 import { getCachedCryptoEngine, randomSalt, randomSessionId } from "./crypto.ts";
 import { IgnoreMatcher } from "./ignore.ts";
 import { AbortError, RateLimiter, cancellableSleep } from "./ratelimiter.ts";
-import { packVaultToTarGz, scanVaultDirectory } from "./tar.ts";
+import {
+  ensurePrivateDirectory,
+  fileIdentityKey,
+  packVaultToTarGz,
+  scanVaultDirectory,
+} from "./tar.ts";
 import {
   DEFAULT_PLUGIN_ID,
   type BackupProgress,
@@ -38,10 +43,8 @@ export interface BackupRunOptions {
   maxChunkRetries?: number;
 }
 
-/**
- * Anchored sliding-window throughput estimator with attempt rollback support.
- * Avoids fencepost double-counting and single-sample spikes on slow uplinks.
- */
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+
 class SpeedTracker {
   private readonly samples: Array<{ t: number; bytes: number; attemptId: number }> = [];
   private readonly windowMs = 5000;
@@ -96,22 +99,50 @@ class SpeedTracker {
   }
 }
 
+/**
+ * Uses a user-private staging directory (not shared /tmp) to prevent symlink hijacking
+ * and world-readable session/archive exposure on multi-user systems.
+ */
 export function getDefaultStagingDir(vaultRoot: string, pluginId = DEFAULT_PLUGIN_ID): string {
   const hash = crypto.createHash("sha256").update(vaultRoot).digest("hex").slice(0, 12);
-  return path.join(os.tmpdir(), pluginId || DEFAULT_PLUGIN_ID, hash);
+  const safeId = (pluginId || DEFAULT_PLUGIN_ID).replace(/[^a-zA-Z0-9_-]/g, "_");
+  if (process.platform === "win32") {
+    const base = process.env.LOCALAPPDATA || os.tmpdir();
+    return path.join(base, safeId, "staging", hash);
+  }
+  const home = os.homedir();
+  if (home) {
+    return path.join(home, ".cache", safeId, hash);
+  }
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  return path.join(os.tmpdir(), `${safeId}-${uid}`, hash);
+}
+
+/**
+ * Deterministically derives and confines a staged archive path strictly inside stagingDir.
+ * Never trusts an arbitrary archivePath string persisted in data.json!
+ */
+export function resolveConfinedArchivePath(stagingDir: string, sessionId: string): string | null {
+  if (!SAFE_SESSION_ID_RE.test(sessionId)) {
+    return null;
+  }
+  const resolvedDir = path.resolve(stagingDir);
+  const candidate = path.resolve(resolvedDir, `${sessionId}.tar.gz`);
+  if (path.dirname(candidate) !== resolvedDir) {
+    return null;
+  }
+  return candidate;
 }
 
 export function normalizeRateLimitBytesPerSec(rateLimitKBps: number): number {
   if (!Number.isFinite(rateLimitKBps) || rateLimitKBps <= 0) {
     return 0;
   }
-  // Minimum active rate limit is 1 KB/s (1024 B/s) to prevent tiny floats flooring to 0 (unlimited).
   return Math.max(1024, Math.floor(rateLimitKBps * 1024));
 }
 
 export function normalizeChunkSizeBytes(chunkSizeKB: number, rateBytesPerSec = 0): number {
   let clampedKB = Math.max(16, Math.min(1024, Math.floor(chunkSizeKB || 64)));
-  // At very low transfer speeds, cap effective chunk size so each chunk finishes within ~90s.
   if (rateBytesPerSec > 0) {
     const maxChunkKBForRate = Math.max(16, Math.floor((rateBytesPerSec * 90) / 1024));
     clampedKB = Math.min(clampedKB, maxChunkKBForRate);
@@ -119,35 +150,129 @@ export function normalizeChunkSizeBytes(chunkSizeKB: number, rateBytesPerSec = 0
   return clampedKB * 1024;
 }
 
+function sameNormalizedServerUrl(a: string, b: string): boolean {
+  try {
+    const ua = normalizeServerBaseUrl(a);
+    const ub = normalizeServerBaseUrl(b);
+    return ua.origin === ub.origin && ua.pathname.replace(/\/+$/, "") === ub.pathname.replace(/\/+$/, "");
+  } catch {
+    return false;
+  }
+}
+
+async function collectProtectedSecretFileIds(
+  vaultRoot: string,
+  configDir: string,
+  pluginId: string,
+  pluginDir?: string
+): Promise<Set<string>> {
+  const ids = new Set<string>();
+  const dirs = new Set<string>();
+  const cleanConfig = configDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (cleanConfig) {
+    dirs.add(path.join(vaultRoot, ...cleanConfig.split("/"), "plugins", pluginId));
+  }
+  if (pluginDir) {
+    const cleanPDir = pluginDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (cleanPDir) {
+      dirs.add(path.join(vaultRoot, ...cleanPDir.split("/")));
+    }
+  }
+
+  for (const dir of dirs) {
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (!/^(?:data|resume)(?:$|[.\s_-])/i.test(e.name)) continue;
+      try {
+        const st = await fs.promises.lstat(path.join(dir, e.name));
+        if (st.isFile()) {
+          const id = fileIdentityKey(st);
+          if (id) ids.add(id);
+        }
+      } catch {
+        // ignore missing
+      }
+    }
+  }
+  return ids;
+}
+
 /**
- * Sweeps crash-orphaned .tar.gz archives in stagingDir that are not referenced by activeArchivePath.
+ * Safely sweeps crash-orphaned .tar.gz archives inside a verified private stagingDir.
  */
 export async function cleanupOrphanStagingFiles(
   stagingDir: string,
-  activeArchivePath?: string | null
+  activeSessionId?: string | null
 ): Promise<void> {
+  let lst: fs.Stats;
+  try {
+    lst = await fs.promises.lstat(stagingDir);
+  } catch {
+    return;
+  }
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    return;
+  }
+  if (typeof process.getuid === "function" && lst.uid !== process.getuid()) {
+    return;
+  }
+
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(stagingDir, { withFileTypes: true });
   } catch {
     return;
   }
-  const activeResolved = activeArchivePath ? path.resolve(activeArchivePath) : null;
+
+  const activeName =
+    activeSessionId && SAFE_SESSION_ID_RE.test(activeSessionId)
+      ? `${activeSessionId}.tar.gz`
+      : null;
+
   for (const e of entries) {
-    if (!e.isFile() || !e.name.endsWith(".tar.gz")) {
+    if (!e.name.endsWith(".tar.gz") || e.name === activeName) {
       continue;
     }
-    const full = path.resolve(stagingDir, e.name);
-    if (activeResolved && full === activeResolved) {
-      continue;
+    const full = path.join(stagingDir, e.name);
+    try {
+      const fstat = await fs.promises.lstat(full);
+      if (fstat.isSymbolicLink() || !fstat.isFile()) {
+        continue;
+      }
+      await fs.promises.unlink(full);
+    } catch {
+      // ignore
     }
-    await fs.promises.unlink(full).catch(() => {});
+  }
+}
+
+async function openArchiveReadSafe(archivePath: string): Promise<{ fh: fs.promises.FileHandle; st: fs.Stats }> {
+  const flags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_NONBLOCK ?? 0);
+  const fh = await fs.promises.open(archivePath, flags);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      await fh.close();
+      throw new Error("Staged archive is not a regular file");
+    }
+    return { fh, st };
+  } catch (err) {
+    await fh.close().catch(() => {});
+    throw err;
   }
 }
 
 async function computeFileSha256Hex(filePath: string, signal?: AbortSignal): Promise<string> {
   const h = crypto.createHash("sha256");
-  const fh = await fs.promises.open(filePath, "r");
+  const { fh } = await openArchiveReadSafe(filePath);
   try {
     const buf = Buffer.allocUnsafe(128 * 1024);
     let offset = 0;
@@ -166,22 +291,22 @@ async function computeFileSha256Hex(filePath: string, signal?: AbortSignal): Pro
   }
 }
 
-function isValidResumeStateSchema(state: ResumeState | null): state is ResumeState {
+export function isValidResumeStateSchema(state: unknown): state is ResumeState {
   if (!state || typeof state !== "object") return false;
-  if (typeof state.sessionId !== "string" || !/^[a-zA-Z0-9_-]{8,64}$/.test(state.sessionId)) {
+  const s = state as Partial<ResumeState>;
+  if (typeof s.sessionId !== "string" || !SAFE_SESSION_ID_RE.test(s.sessionId)) {
     return false;
   }
-  if (typeof state.sessionSaltB64 !== "string" || Buffer.from(state.sessionSaltB64, "base64").length !== 32) {
+  if (typeof s.sessionSaltB64 !== "string" || Buffer.from(s.sessionSaltB64, "base64").length !== 32) {
     return false;
   }
-  if (typeof state.serverUrl !== "string" || !state.serverUrl.trim()) return false;
-  if (typeof state.archivePath !== "string" || !state.archivePath) return false;
-  if (typeof state.archiveSha256 !== "string" || !/^[0-9a-f]{64}$/i.test(state.archiveSha256)) {
+  if (typeof s.serverUrl !== "string" || !s.serverUrl.trim()) return false;
+  if (typeof s.archiveSha256 !== "string" || !/^[0-9a-f]{64}$/i.test(s.archiveSha256)) {
     return false;
   }
-  if (!Number.isSafeInteger(state.totalSize) || state.totalSize <= 0) return false;
-  if (!Number.isSafeInteger(state.chunkSize) || state.chunkSize < 4096) return false;
-  if (!Number.isSafeInteger(state.totalChunks) || state.totalChunks <= 0) return false;
+  if (!Number.isSafeInteger(s.totalSize) || (s.totalSize ?? 0) <= 0) return false;
+  if (!Number.isSafeInteger(s.chunkSize) || (s.chunkSize ?? 0) < 4096) return false;
+  if (!Number.isSafeInteger(s.totalChunks) || (s.totalChunks ?? 0) <= 0) return false;
   return true;
 }
 
@@ -228,6 +353,7 @@ export async function testServerConnection(
     crypto: engine,
     allowInsecureTLS: settings.allowInsecureTLS,
   });
+  engine.zeroize();
   try {
     return await client.ping(signal);
   } finally {
@@ -248,7 +374,8 @@ function validateServerStatusMatchesLocal(
       "Server session metadata does not match local resume state.",
       "session_mismatch",
       0,
-      false
+      false,
+      true
     );
   }
   const clean: number[] = [];
@@ -262,12 +389,35 @@ function validateServerStatusMatchesLocal(
   return clean;
 }
 
+async function cleanupLocalResumeSafe(
+  store: ResumeStateStore,
+  stagingDir: string,
+  state: ResumeState | null
+): Promise<void> {
+  if (state && SAFE_SESSION_ID_RE.test(state.sessionId)) {
+    // Only ever unlink the confined archive inside stagingDir — NEVER an arbitrary state.archivePath!
+    const safePath = resolveConfinedArchivePath(stagingDir, state.sessionId);
+    if (safePath) {
+      try {
+        const lst = await fs.promises.lstat(safePath);
+        if (!lst.isSymbolicLink() && lst.isFile()) {
+          await fs.promises.unlink(safePath);
+        }
+      } catch {
+        // ignore missing
+      }
+    }
+  }
+  await store.saveResumeState(null);
+}
+
 /**
  * Checks whether an existing local ResumeState is still valid both locally and on the server.
  */
 export async function checkResumableBackup(
   settings: BackupSettings,
   store: ResumeStateStore,
+  stagingDir: string,
   expectedVaultName?: string,
   signal?: AbortSignal
 ): Promise<ResumableInfo | null> {
@@ -275,13 +425,12 @@ export async function checkResumableBackup(
   if (!state) return null;
 
   if (!isValidResumeStateSchema(state)) {
-    await cleanupLocalResume(store, state);
+    // Never unlink untrusted paths when schema fails; just clear stored state.
+    await store.saveResumeState(null);
     return null;
   }
 
-  const normCurrentUrl = settings.serverUrl.trim().replace(/\/+$/, "");
-  const normStateUrl = state.serverUrl.trim().replace(/\/+$/, "");
-  if (normCurrentUrl !== normStateUrl) {
+  if (!sameNormalizedServerUrl(settings.serverUrl, state.serverUrl)) {
     return null;
   }
 
@@ -290,15 +439,20 @@ export async function checkResumableBackup(
     return null;
   }
 
-  // Verify local staged archive exists with expected size
+  const confinedPath = resolveConfinedArchivePath(stagingDir, state.sessionId);
+  if (!confinedPath) {
+    await store.saveResumeState(null);
+    return null;
+  }
+
   try {
-    const st = await fs.promises.stat(state.archivePath);
-    if (!st.isFile() || st.size !== state.totalSize) {
-      await cleanupLocalResume(store, state);
+    const lst = await fs.promises.lstat(confinedPath);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size !== state.totalSize) {
+      await cleanupLocalResumeSafe(store, stagingDir, state);
       return null;
     }
   } catch {
-    await cleanupLocalResume(store, state);
+    await cleanupLocalResumeSafe(store, stagingDir, state);
     return null;
   }
 
@@ -313,62 +467,72 @@ export async function checkResumableBackup(
     allowInsecureTLS: settings.allowInsecureTLS,
   });
 
+  let sessionKey: Buffer | null = null;
   try {
-    let sessionKey: Buffer;
     try {
       const salt = Buffer.from(state.sessionSaltB64, "base64");
       sessionKey = engine.deriveSessionKey(salt, state.sessionId);
     } catch {
-      await cleanupLocalResume(store, state);
+      await cleanupLocalResumeSafe(store, stagingDir, state);
       return null;
     }
 
     const status = await withControlRetry(
-      () => client.getSessionStatus(state.sessionId, sessionKey, signal),
+      () => client.getSessionStatus(state.sessionId, sessionKey!, signal),
       signal
     );
     if (!status) {
-      await cleanupLocalResume(store, state);
+      await cleanupLocalResumeSafe(store, stagingDir, state);
       return null;
     }
 
     const receivedChunks = validateServerStatusMatchesLocal(state, status);
     return {
-      resumeState: state,
+      resumeState: { ...state, archivePath: confinedPath },
       receivedChunks,
       totalChunks: status.total_chunks,
     };
   } catch (err) {
     if (
       err instanceof BackupClientError &&
+      err.authenticated &&
       ((err.statusCode === 404 && err.code === "session_not_found") ||
         err.code === "session_mismatch")
     ) {
-      await cleanupLocalResume(store, state);
+      await cleanupLocalResumeSafe(store, stagingDir, state);
       return null;
     }
     throw err;
   } finally {
+    sessionKey?.fill(0);
+    engine.zeroize();
     client.destroy();
   }
 }
 
+/**
+ * Discards local checkpoint safely. Only sends an authenticated DELETE to the server when
+ * state.serverUrl matches the current configured settings.serverUrl (prevents SSRF & HMAC exfiltration).
+ */
 export async function discardResumableBackup(
   settings: BackupSettings,
-  store: ResumeStateStore
+  store: ResumeStateStore,
+  stagingDir: string
 ): Promise<void> {
   const state = store.getResumeState();
   if (!state) return;
 
-  // Target the original session's server URL, falling back to current settings.
-  const targetUrl = (state.serverUrl || settings.serverUrl || "").trim();
-  if (settings.password && targetUrl && /^[a-zA-Z0-9_-]{8,64}$/.test(state.sessionId)) {
+  if (
+    isValidResumeStateSchema(state) &&
+    settings.password &&
+    sameNormalizedServerUrl(settings.serverUrl, state.serverUrl)
+  ) {
     const engine = await getCachedCryptoEngine(settings.password).catch(() => null);
     if (engine) {
       let client: BackupClient | null = null;
       try {
         client = new BackupClient({
-          serverUrl: targetUrl,
+          serverUrl: settings.serverUrl,
           crypto: engine,
           allowInsecureTLS: settings.allowInsecureTLS,
         });
@@ -376,19 +540,13 @@ export async function discardResumableBackup(
       } catch {
         // Best-effort server cleanup
       } finally {
+        engine.zeroize();
         client?.destroy();
       }
     }
   }
 
-  await cleanupLocalResume(store, state);
-}
-
-async function cleanupLocalResume(store: ResumeStateStore, state: ResumeState): Promise<void> {
-  if (state.archivePath) {
-    await fs.promises.unlink(state.archivePath).catch(() => {});
-  }
-  await store.saveResumeState(null);
+  await cleanupLocalResumeSafe(store, stagingDir, isValidResumeStateSchema(state) ? state : null);
 }
 
 /**
@@ -408,7 +566,6 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
     maxChunkRetries = 5,
   } = options;
 
-  // Snapshot settings so mid-backup UI edits cannot mutate this run's parameters.
   const settings: BackupSettings = { ...options.settings };
 
   if (!settings.serverUrl.trim()) {
@@ -444,7 +601,7 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
   };
 
   let state: ResumeState | null = null;
-  let sessionKey: Buffer;
+  let sessionKey: Buffer | null = null;
   let receivedSet = new Set<number>();
   let resumed = false;
   let skippedFiles = 0;
@@ -453,12 +610,10 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
     if (mode === "resume") {
       const existing = store.getResumeState();
       if (!isValidResumeStateSchema(existing)) {
-        if (existing) await cleanupLocalResume(store, existing);
+        await store.saveResumeState(null);
         throw new BackupClientError("No valid resumable backup state was found.", "invalid_resume", 0, false);
       }
-      const normCurrentUrl = settings.serverUrl.trim().replace(/\/+$/, "");
-      const normStateUrl = existing.serverUrl.trim().replace(/\/+$/, "");
-      if (normCurrentUrl !== normStateUrl) {
+      if (!sameNormalizedServerUrl(settings.serverUrl, existing.serverUrl)) {
         throw new BackupClientError(
           "Server URL changed since this backup was paused. Start a fresh backup instead.",
           "url_mismatch",
@@ -466,8 +621,13 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
           false
         );
       }
+      const confinedArchivePath = resolveConfinedArchivePath(stagingDir, existing.sessionId);
+      if (!confinedArchivePath) {
+        await store.saveResumeState(null);
+        throw new BackupClientError("Invalid staged archive location.", "invalid_resume", 0, false);
+      }
 
-      state = existing;
+      state = { ...existing, archivePath: confinedArchivePath };
       const salt = Buffer.from(state.sessionSaltB64, "base64");
       sessionKey = engine.deriveSessionKey(salt, state.sessionId);
 
@@ -480,22 +640,22 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
       });
 
       const status = await withControlRetry(
-        () => client.getSessionStatus(state!.sessionId, sessionKey, signal),
+        () => client.getSessionStatus(state!.sessionId, sessionKey!, signal),
         signal
       );
       if (!status) {
-        await cleanupLocalResume(store, state);
+        await cleanupLocalResumeSafe(store, stagingDir, state);
         throw new BackupClientError(
           "Server upload session expired or was removed. Please start a fresh backup.",
           "session_not_found",
           404,
-          false
+          false,
+          true
         );
       }
       const validReceived = validateServerStatusMatchesLocal(state, status);
       receivedSet = new Set<number>(validReceived);
 
-      // Verify local archive integrity before uploading remaining chunks so corruption never loops 422.
       if (receivedSet.size < state.totalChunks) {
         emit({
           phase: "initializing",
@@ -507,9 +667,9 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
         });
         let localOk = false;
         try {
-          const st = await fs.promises.stat(state.archivePath);
-          if (st.isFile() && st.size === state.totalSize) {
-            const actualHash = await computeFileSha256Hex(state.archivePath, signal);
+          const lst = await fs.promises.lstat(confinedArchivePath);
+          if (!lst.isSymbolicLink() && lst.isFile() && lst.size === state.totalSize) {
+            const actualHash = await computeFileSha256Hex(confinedArchivePath, signal);
             localOk = actualHash === state.archiveSha256.toLowerCase();
           }
         } catch (err) {
@@ -517,7 +677,7 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
           localOk = false;
         }
         if (!localOk) {
-          await discardResumableBackup(settings, store);
+          await discardResumableBackup(settings, store, stagingDir);
           throw new BackupClientError(
             "Local staged archive is missing or corrupted. Cleared stale resume state; please start a fresh backup.",
             "local_archive_corrupt",
@@ -528,15 +688,21 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
       }
       resumed = true;
     } else {
-      // Discard any previous resume state and sweep orphaned temp archives
       const prev = store.getResumeState();
       if (prev) {
-        await discardResumableBackup(settings, store);
+        await discardResumableBackup(settings, store, stagingDir);
       }
+      await ensurePrivateDirectory(stagingDir);
       await cleanupOrphanStagingFiles(stagingDir, null);
 
-      // 1. Scan Vault
+      // 1. Scan Vault (including inode-level hardlink protection for own data.json / resume.json)
       emit({ phase: "scanning", message: "Scanning vault files..." });
+      const forbiddenFileIds = await collectProtectedSecretFileIds(
+        vaultRoot,
+        configDir,
+        pluginId,
+        pluginDir
+      );
       const matcher = new IgnoreMatcher({
         configDir,
         includeConfigDir: settings.includeConfigDir,
@@ -554,12 +720,16 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
             filesScanned: count,
           });
         },
-        signal
+        signal,
+        forbiddenFileIds
       );
 
-      // 2. Pack into temporary .tar.gz archive
+      // 2. Pack into exclusively created temporary .tar.gz inside private stagingDir
       const sessionId = randomSessionId();
-      const archivePath = path.join(stagingDir, `${sessionId}.tar.gz`);
+      const archivePath = resolveConfinedArchivePath(stagingDir, sessionId);
+      if (!archivePath) {
+        throw new Error("Failed to construct confined archive path");
+      }
       emit({
         phase: "packing",
         message: `Compressing ${scan.fileCount} files...`,
@@ -678,9 +848,8 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
 
     emitUploadProgress();
 
-    // Only open staged archive when there are remaining chunks to upload.
     if (receivedSet.size < state.totalChunks) {
-      const fh = await fs.promises.open(state.archivePath, "r");
+      const { fh } = await openArchiveReadSafe(state.archivePath);
       try {
         for (let idx = 0; idx < state.totalChunks; idx++) {
           if (receivedSet.has(idx)) {
@@ -743,10 +912,11 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
               }
               if (
                 err instanceof BackupClientError &&
+                err.authenticated &&
                 err.statusCode === 404 &&
                 err.code === "session_not_found"
               ) {
-                await cleanupLocalResume(store, state);
+                await cleanupLocalResumeSafe(store, stagingDir, state);
                 throw err;
               }
               const retryable = err instanceof BackupClientError ? err.retryable : true;
@@ -768,7 +938,6 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
           state.uploadedChunks = completedChunks;
           chunksSinceLastSave++;
 
-          // Throttle local data.json resume saves (server bitset is source of truth).
           const nowMs = performance.now();
           if (chunksSinceLastSave >= 20 || nowMs - lastResumeSaveMs >= 5000) {
             chunksSinceLastSave = 0;
@@ -778,7 +947,6 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
           emitUploadProgress();
         }
       } finally {
-        // Always close file handle BEFORE outer catch can unlink on Windows!
         await fh.close();
       }
     }
@@ -787,11 +955,10 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
       throw new AbortError(String(signal.reason ?? "paused"));
     }
 
-    // Persist final chunk count before finalizing
     state.uploadedChunks = state.totalChunks;
     await store.saveResumeState(state).catch(() => {});
 
-    // 5. Finalize on server (idempotent receipt cache allows safe retry on transient errors)
+    // 5. Finalize on server
     emit({
       phase: "finalizing",
       message: "Upload complete. Server is verifying checksum and extracting plaintext snapshot...",
@@ -807,26 +974,27 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
     let completeRes;
     try {
       completeRes = await withControlRetry(
-        () => client.completeSession(state!.sessionId, sessionKey, signal),
+        () => client.completeSession(state!.sessionId, sessionKey!, signal),
         signal,
         2
       );
     } catch (err) {
-      if (err instanceof BackupClientError) {
+      // Only wipe local/remote checkpoint on cryptographically AUTHENTICATED server errors!
+      if (err instanceof BackupClientError && err.authenticated) {
         if (err.statusCode === 404 && err.code === "session_not_found") {
-          await cleanupLocalResume(store, state);
+          await cleanupLocalResumeSafe(store, stagingDir, state);
         } else if (
           err.statusCode === 422 &&
           (err.code === "checksum_mismatch" || err.code === "invalid_archive")
         ) {
-          await discardResumableBackup(settings, store);
+          await discardResumableBackup(settings, store, stagingDir);
         }
       }
       throw err;
     }
 
     // 6. Cleanup local staged archive and resume state
-    await cleanupLocalResume(store, state);
+    await cleanupLocalResumeSafe(store, stagingDir, state);
 
     const result: BackupResult = {
       snapshotName: completeRes.snapshot_name,
@@ -853,10 +1021,9 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
 
     return result;
   } catch (err) {
-    // Handle discard cleanup uniformly across ALL phases after fh is guaranteed closed.
     if (isDiscardSignal(err, signal)) {
       if (state) {
-        await discardResumableBackup(settings, store);
+        await discardResumableBackup(settings, store, stagingDir);
       }
       throw err instanceof AbortError ? err : new AbortError("discard");
     }
@@ -865,6 +1032,8 @@ export async function runBackup(options: BackupRunOptions): Promise<BackupResult
     }
     throw err;
   } finally {
+    sessionKey?.fill(0);
+    engine.zeroize();
     client.destroy();
   }
 }

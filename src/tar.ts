@@ -6,9 +6,16 @@ import { IgnoreMatcher } from "./ignore.ts";
 import { AbortError } from "./ratelimiter.ts";
 
 const MAX_SCAN_DEPTH = 128;
-// Files <= 4 MiB are read atomically into memory before emitting tar headers,
-// guaranteeing consistency even if Obsidian auto-saves a note during packing.
 const ATOMIC_BUFFER_THRESHOLD = 4 * 1024 * 1024;
+function hasUnsafeFilenameChars(name: string): boolean {
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f || code === 0x5c) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface ScannedEntry {
   absPath: string;
@@ -19,11 +26,13 @@ export interface ScannedEntry {
 }
 
 export interface ScanResult {
+  vaultRealRoot: string;
   entries: ScannedEntry[];
   fileCount: number;
   totalPlainBytes: number;
   skippedSymlinks: number;
   skippedUnreadable: number;
+  forbiddenFileIds: Set<string>;
 }
 
 export interface PackResult {
@@ -42,15 +51,46 @@ function checkAbort(signal?: AbortSignal): void {
   }
 }
 
+export function fileIdentityKey(st: fs.Stats): string | null {
+  if (st.ino === 0) return null;
+  return `${st.dev}:${st.ino}`;
+}
+
+function isWithinRoot(realTarget: string, realRoot: string): boolean {
+  if (realTarget === realRoot) return true;
+  const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  return realTarget.startsWith(prefix);
+}
+
 /**
- * Recursively scans the vault directory using lstat, tracking (dev, ino) cycles and depth cap,
- * applying IgnoreMatcher and skipping symlinks/vanished entries safely.
+ * Verifies a staging directory is a real, non-symlink directory with private 0o700 permissions
+ * owned by the current UID (on POSIX), preventing shared-tmp hijacking.
+ */
+export async function ensurePrivateDirectory(dirPath: string): Promise<string> {
+  await fs.promises.mkdir(dirPath, { recursive: true, mode: 0o700 });
+  const lst = await fs.promises.lstat(dirPath);
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    throw new Error(`Staging path must be a real directory (symlinks disallowed): ${dirPath}`);
+  }
+  if (typeof process.getuid === "function" && lst.uid !== process.getuid()) {
+    throw new Error(`Staging directory is not owned by the current user: ${dirPath}`);
+  }
+  if (process.platform !== "win32" && (lst.mode & 0o077) !== 0) {
+    await fs.promises.chmod(dirPath, 0o700);
+  }
+  return fs.promises.realpath(dirPath);
+}
+
+/**
+ * Recursively scans the vault directory using lstat + realpath confinement + (dev, ino)
+ * cycle/hardlink protection, applying IgnoreMatcher and skipping symlinks safely.
  */
 export async function scanVaultDirectory(
   vaultRoot: string,
   matcher: IgnoreMatcher,
   onProgress?: (filesFound: number) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  forbiddenFileIds?: Set<string>
 ): Promise<ScanResult> {
   const entries: ScannedEntry[] = [];
   let fileCount = 0;
@@ -58,10 +98,13 @@ export async function scanVaultDirectory(
   let skippedSymlinks = 0;
   let skippedUnreadable = 0;
   const visitedDirs = new Set<string>();
+  const forbidden = forbiddenFileIds ?? new Set<string>();
 
-  const rootStat = await fs.promises.stat(vaultRoot);
-  if (rootStat.ino !== 0) {
-    visitedDirs.add(`${rootStat.dev}:${rootStat.ino}`);
+  const vaultRealRoot = await fs.promises.realpath(vaultRoot);
+  const rootStat = await fs.promises.stat(vaultRealRoot);
+  const rootKey = fileIdentityKey(rootStat);
+  if (rootKey) {
+    visitedDirs.add(rootKey);
   }
 
   async function walk(absDir: string, relPrefix: string, depth: number): Promise<void> {
@@ -71,11 +114,24 @@ export async function scanVaultDirectory(
       return;
     }
 
+    // Confirm subdirectory resolves strictly inside vaultRealRoot before listing.
+    if (depth > 0) {
+      try {
+        const realDir = await fs.promises.realpath(absDir);
+        if (!isWithinRoot(realDir, vaultRealRoot)) {
+          skippedSymlinks++;
+          return;
+        }
+      } catch {
+        skippedUnreadable++;
+        return;
+      }
+    }
+
     let dirEntries: fs.Dirent[];
     try {
       dirEntries = await fs.promises.readdir(absDir, { withFileTypes: true });
     } catch (err) {
-      // Propagate root errors; skip vanished/unreadable subdirectories gracefully.
       if (depth === 0) throw err;
       skippedUnreadable++;
       return;
@@ -85,6 +141,13 @@ export async function scanVaultDirectory(
 
     for (const dirent of dirEntries) {
       checkAbort(signal);
+
+      // Skip filenames containing backslashes or control characters (path-separator ambiguity).
+      if (hasUnsafeFilenameChars(dirent.name)) {
+        skippedUnreadable++;
+        continue;
+      }
+
       const absPath = path.join(absDir, dirent.name);
       const relPosixPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
 
@@ -107,8 +170,8 @@ export async function scanVaultDirectory(
       }
 
       if (isDir) {
-        if (st.ino !== 0) {
-          const dirKey = `${st.dev}:${st.ino}`;
+        const dirKey = fileIdentityKey(st);
+        if (dirKey) {
           if (visitedDirs.has(dirKey)) {
             continue;
           }
@@ -123,6 +186,11 @@ export async function scanVaultDirectory(
         });
         await walk(absPath, relPosixPath, depth + 1);
       } else if (st.isFile()) {
+        const idKey = fileIdentityKey(st);
+        if (idKey && forbidden.has(idKey)) {
+          // Block hardlinks to protected plugin secret files (data.json / resume.json).
+          continue;
+        }
         entries.push({
           absPath,
           relPosixPath,
@@ -139,10 +207,18 @@ export async function scanVaultDirectory(
     }
   }
 
-  await walk(vaultRoot, "", 0);
+  await walk(vaultRealRoot, "", 0);
   onProgress?.(fileCount);
 
-  return { entries, fileCount, totalPlainBytes, skippedSymlinks, skippedUnreadable };
+  return {
+    vaultRealRoot,
+    entries,
+    fileCount,
+    totalPlainBytes,
+    skippedSymlinks,
+    skippedUnreadable,
+    forbiddenFileIds: forbidden,
+  };
 }
 
 function formatPaxRecord(key: string, value: string): Buffer {
@@ -277,22 +353,43 @@ function waitForStreamClose(stream: fs.WriteStream): Promise<void> {
 }
 
 async function openRegularFileNoFollow(
-  absPath: string
+  absPath: string,
+  vaultRealRoot: string,
+  forbiddenFileIds: Set<string>
 ): Promise<{ fh: fs.promises.FileHandle; st: fs.Stats } | null> {
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  // Pre-open check: verify lstat + realpath stay strictly inside vaultRealRoot (blocks intermediate-dir symlinks & Windows junctions).
+  try {
+    const lst = await fs.promises.lstat(absPath);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return null;
+    }
+    const real = await fs.promises.realpath(absPath);
+    if (!isWithinRoot(real, vaultRealRoot)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  // O_NONBLOCK prevents hanging forever if a file was swapped with a FIFO (named pipe) before open().
+  const flags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_NONBLOCK ?? 0);
+
   let fh: fs.promises.FileHandle;
   try {
     fh = await fs.promises.open(absPath, flags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    // Skip files deleted, replaced with symlinks, or transiently locked during live Obsidian editing.
     if (
       code === "ENOENT" ||
       code === "ELOOP" ||
       code === "EACCES" ||
       code === "EPERM" ||
       code === "EBUSY" ||
-      code === "EISDIR"
+      code === "EISDIR" ||
+      code === "ENXIO"
     ) {
       return null;
     }
@@ -305,13 +402,10 @@ async function openRegularFileNoFollow(
       await fh.close();
       return null;
     }
-    // On platforms without O_NOFOLLOW (e.g. Windows), re-verify with lstat.
-    if (!fs.constants.O_NOFOLLOW) {
-      const lst = await fs.promises.lstat(absPath);
-      if (lst.isSymbolicLink() || !lst.isFile()) {
-        await fh.close();
-        return null;
-      }
+    const idKey = fileIdentityKey(st);
+    if (idKey && forbiddenFileIds.has(idKey)) {
+      await fh.close();
+      return null;
     }
     return { fh, st };
   } catch {
@@ -375,8 +469,8 @@ async function emitEntryHeaders(
 }
 
 /**
- * Packs scanned vault entries into a POSIX PAX .tar.gz file at outArchivePath,
- * computing the compressed archive's SHA-256 hash on the fly.
+ * Packs scanned vault entries into an exclusively created POSIX PAX .tar.gz file
+ * inside a verified private directory, computing SHA-256 on the fly.
  */
 export async function packVaultToTarGz(
   scan: ScanResult,
@@ -384,11 +478,19 @@ export async function packVaultToTarGz(
   onProgress?: (filesPacked: number, totalFiles: number) => void,
   signal?: AbortSignal
 ): Promise<PackResult> {
-  await fs.promises.mkdir(path.dirname(outArchivePath), { recursive: true });
+  await ensurePrivateDirectory(path.dirname(outArchivePath));
+
+  // Open archive exclusively with O_CREAT | O_EXCL | O_NOFOLLOW (mode 0o600) to prevent symlink clobbering.
+  const openFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const outFh = await fs.promises.open(outArchivePath, openFlags, 0o600);
+  const outFile = outFh.createWriteStream({ autoClose: true });
 
   const gzip = zlib.createGzip({ level: 6 });
   const hash = crypto.createHash("sha256");
-  const outFile = fs.createWriteStream(outArchivePath, { mode: 0o600 });
 
   let compressedBytes = 0;
   let streamError: Error | null = null;
@@ -417,7 +519,6 @@ export async function packVaultToTarGz(
     });
     outFile.once("error", (err) => {
       streamError = err;
-      // Propagate downstream write error (e.g. ENOSPC) upstream so gzip never deadlocks.
       gzip.destroy(err);
       done(err);
     });
@@ -427,7 +528,6 @@ export async function packVaultToTarGz(
       done(err);
     });
   });
-  // Prevent UnhandledPromiseRejection if an error occurs before `await finished`.
   finished.catch(() => {});
 
   gzip.pipe(outFile);
@@ -454,7 +554,11 @@ export async function packVaultToTarGz(
         continue;
       }
 
-      const opened = await openRegularFileNoFollow(entry.absPath);
+      const opened = await openRegularFileNoFollow(
+        entry.absPath,
+        scan.vaultRealRoot,
+        scan.forbiddenFileIds
+      );
       if (!opened) {
         skippedFiles++;
         continue;
@@ -463,7 +567,6 @@ export async function packVaultToTarGz(
       const { fh, st } = opened;
       try {
         if (st.size <= ATOMIC_BUFFER_THRESHOLD) {
-          // Atomic snapshot read for normal notes/assets: immune to concurrent Obsidian auto-saves.
           const content = await fh.readFile();
           const finalStat = await fh.stat().catch(() => st);
           await emitEntryHeaders(gzip, tarPath, content.length, finalStat.mtimeMs, false, signal);
@@ -476,7 +579,6 @@ export async function packVaultToTarGz(
           }
           actualPlainBytes += content.length;
         } else {
-          // Large file streaming with shrink/growth integrity verification.
           const expectedSize = st.size;
           await emitEntryHeaders(gzip, tarPath, expectedSize, st.mtimeMs, false, signal);
 
@@ -495,7 +597,6 @@ export async function packVaultToTarGz(
             written += bytesRead;
           }
 
-          // Probe 1 extra byte to catch mid-pack file growth instead of silently truncating.
           const probe = Buffer.allocUnsafe(1);
           const extra = await fh.read(probe, 0, 1, expectedSize);
           if (extra.bytesRead > 0) {
@@ -518,7 +619,6 @@ export async function packVaultToTarGz(
       }
     }
 
-    // Standard two 512-byte EOF zero blocks
     await writeStreamBuffer(gzip, Buffer.alloc(1024, 0), signal);
     gzip.end();
     await finished;
@@ -535,7 +635,6 @@ export async function packVaultToTarGz(
   } catch (err) {
     gzip.destroy();
     outFile.destroy();
-    // Wait for file handle close before unlinking so Windows never leaks temp files on EBUSY.
     await waitForStreamClose(outFile);
     await fs.promises.unlink(outArchivePath).catch(() => {});
     throw err;

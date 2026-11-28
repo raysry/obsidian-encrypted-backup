@@ -21,10 +21,12 @@ import (
 )
 
 const (
-	MinChunkSize        = 4 * 1024         // 4 KiB
-	MaxChunkSize        = 16 * 1024 * 1024 // 16 MiB
-	MaxTotalChunks      = 1_000_000        // Hard cap on chunks per session
-	CompletedReceiptTTL = 15 * time.Minute // Idempotent /complete retry cache TTL
+	MinChunkSize             = 4 * 1024         // 4 KiB
+	MaxChunkSize             = 16 * 1024 * 1024 // 16 MiB
+	MaxTotalChunks           = 1_000_000        // Hard cap on chunks per session
+	CompletedReceiptTTL      = 15 * time.Minute // Idempotent /complete retry cache TTL
+	CompletedReplayGuardTTL  = 24 * time.Hour   // Prevent post-restart replay of completed session IDs
+	MaxConcurrentExtractions = 2
 )
 
 var (
@@ -117,41 +119,82 @@ type activeSession struct {
 // SessionManager manages upload staging directories, resume state, and completion.
 // Lock invariant: sm.mu, sess.mu, and vaultLocks[v] are NEVER nested — at most ONE mutex is held at any instant.
 type SessionManager struct {
-	mu         sync.RWMutex
-	cfg        *Config
-	crypto     *CryptoEngine
-	stagingDir string
-	sessions   map[string]*activeSession
-	completed  map[string]completedReceipt
-	vaultLocks map[string]*sync.Mutex
-	nowFunc    func() time.Time
+	mu              sync.RWMutex
+	cfg             *Config
+	crypto          *CryptoEngine
+	stagingDir      string
+	completedDBPath string
+	sessions        map[string]*activeSession
+	completed       map[string]completedReceipt
+	completedIDs    map[string]time.Time // Persisted across restarts to block replay of completed sessions
+	vaultLocks      map[string]*sync.Mutex
+	extractSem      chan struct{}
+	nowFunc         func() time.Time
 }
 
 func NewSessionManager(cfg *Config, ce *CryptoEngine) (*SessionManager, error) {
-	if err := os.MkdirAll(cfg.BackupDir, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.BackupDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create backup dir: %w", err)
 	}
+	if info, err := os.Lstat(cfg.BackupDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, fmt.Errorf("backup-dir %q must be a real directory", cfg.BackupDir)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			_ = os.Chmod(cfg.BackupDir, 0o700)
+		}
+	}
+
 	stagingDir := filepath.Join(cfg.BackupDir, ".staging")
-	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+	if err := ensureNonSymlinkDir(stagingDir); err != nil {
 		return nil, fmt.Errorf("create staging dir: %w", err)
 	}
 
 	CleanupOrphanVaultTempDirs(cfg.BackupDir)
 
 	sm := &SessionManager{
-		cfg:        cfg,
-		crypto:     ce,
-		stagingDir: stagingDir,
-		sessions:   make(map[string]*activeSession),
-		completed:  make(map[string]completedReceipt),
-		vaultLocks: make(map[string]*sync.Mutex),
-		nowFunc:    time.Now,
+		cfg:             cfg,
+		crypto:          ce,
+		stagingDir:      stagingDir,
+		completedDBPath: filepath.Join(stagingDir, ".completed-ids.json"),
+		sessions:        make(map[string]*activeSession),
+		completed:       make(map[string]completedReceipt),
+		completedIDs:    make(map[string]time.Time),
+		vaultLocks:      make(map[string]*sync.Mutex),
+		extractSem:      make(chan struct{}, MaxConcurrentExtractions),
+		nowFunc:         time.Now,
 	}
 
+	sm.loadCompletedIDs()
 	if err := sm.loadExistingSessions(); err != nil {
 		return nil, err
 	}
 	return sm, nil
+}
+
+func (sm *SessionManager) loadCompletedIDs() {
+	raw, err := os.ReadFile(sm.completedDBPath)
+	if err != nil {
+		return
+	}
+	var loaded map[string]time.Time
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return
+	}
+	now := sm.nowFunc()
+	for id, exp := range loaded {
+		if sessionIDRe.MatchString(id) && now.Before(exp) {
+			sm.completedIDs[id] = exp
+		}
+	}
+}
+
+func (sm *SessionManager) persistCompletedIDsLocked() {
+	raw, err := json.Marshal(sm.completedIDs)
+	if err != nil {
+		return
+	}
+	_ = writeFileAtomicSynced(sm.completedDBPath, raw, 0o600)
 }
 
 func (sm *SessionManager) getVaultLock(safeVault string) *sync.Mutex {
@@ -178,7 +221,6 @@ func (sm *SessionManager) validateSessionParams(sessionID string, salt []byte, t
 	if chunkSize < MinChunkSize || chunkSize > MaxChunkSize {
 		return "", fmt.Errorf("%w: chunk_size %d out of bounds", ErrInvalidSession, chunkSize)
 	}
-	// Overflow-free ceiling division for totalSize >= 1.
 	expectedChunks64 := (totalSize-1)/int64(chunkSize) + 1
 	if expectedChunks64 <= 0 || expectedChunks64 > MaxTotalChunks || expectedChunks64 > int64(math.MaxInt) {
 		return "", fmt.Errorf("%w: total_chunks %d exceeds limit", ErrInvalidSession, expectedChunks64)
@@ -224,11 +266,16 @@ func (sm *SessionManager) loadExistingSessions() error {
 
 	now := sm.nowFunc()
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		dir := filepath.Join(sm.stagingDir, entry.Name())
 		metaPath := filepath.Join(dir, "meta.json")
+		metaInfo, err := os.Lstat(metaPath)
+		if err != nil || !metaInfo.Mode().IsRegular() {
+			_ = os.RemoveAll(dir)
+			continue
+		}
 		raw, err := os.ReadFile(metaPath)
 		if err != nil {
 			_ = os.RemoveAll(dir)
@@ -241,7 +288,6 @@ func (sm *SessionManager) loadExistingSessions() error {
 			continue
 		}
 
-		// Directory name must be either exact SessionID or SessionID-<random>
 		if entry.Name() != meta.SessionID && !strings.HasPrefix(entry.Name(), meta.SessionID+"-") {
 			_ = os.RemoveAll(dir)
 			continue
@@ -262,7 +308,8 @@ func (sm *SessionManager) loadExistingSessions() error {
 		meta.ArchiveSHA256 = hashLower
 
 		partPath := filepath.Join(dir, "archive.tar.gz.part")
-		partInfo, err := os.Stat(partPath)
+		// Use Lstat so symlinks inside .staging are rejected.
+		partInfo, err := os.Lstat(partPath)
 		if err != nil || !partInfo.Mode().IsRegular() || partInfo.Size() > meta.TotalSize {
 			_ = os.RemoveAll(dir)
 			continue
@@ -270,7 +317,7 @@ func (sm *SessionManager) loadExistingSessions() error {
 
 		bitsetPath := filepath.Join(dir, "received.bitset")
 		updatedAt := meta.CreatedAt
-		if bsInfo, err := os.Stat(bitsetPath); err == nil && bsInfo.ModTime().After(updatedAt) {
+		if bsInfo, err := os.Lstat(bitsetPath); err == nil && bsInfo.Mode().IsRegular() && bsInfo.ModTime().After(updatedAt) {
 			updatedAt = bsInfo.ModTime()
 		}
 		if partInfo.ModTime().After(updatedAt) {
@@ -292,7 +339,6 @@ func (sm *SessionManager) loadExistingSessions() error {
 			copy(bs, rawBS)
 		}
 
-		// Validate every claimed chunk actually fits within the on-disk .part file size.
 		recCount := 0
 		for i := 0; i < meta.TotalChunks; i++ {
 			if !hasBit(bs, i) {
@@ -306,7 +352,6 @@ func (sm *SessionManager) loadExistingSessions() error {
 			recCount++
 		}
 
-		// Avoid duplicate sessionIDs on disk
 		if _, dup := sm.sessions[meta.SessionID]; dup {
 			_ = os.RemoveAll(dir)
 			continue
@@ -362,7 +407,6 @@ func writeFileAtomicSynced(destPath string, data []byte, perm os.FileMode) error
 }
 
 func removeSessionDirSafely(dir string) error {
-	// Delete meta.json first so a mid-cleanup crash can never resurrect the session on restart.
 	_ = os.Remove(filepath.Join(dir, "meta.json"))
 	return os.RemoveAll(dir)
 }
@@ -383,8 +427,11 @@ func (sm *SessionManager) InitSession(sessionID string, salt []byte, payload Ini
 	saltB64 := base64.StdEncoding.EncodeToString(salt)
 
 	for attempt := 0; attempt < 2; attempt++ {
-		// Step 1: check map without nesting locks.
 		sm.mu.RLock()
+		if exp, alreadyDone := sm.completedIDs[sessionID]; alreadyDone && sm.nowFunc().Before(exp) {
+			sm.mu.RUnlock()
+			return nil, nil, ErrSessionConflict
+		}
 		existing := sm.sessions[sessionID]
 		sm.mu.RUnlock()
 
@@ -393,7 +440,6 @@ func (sm *SessionManager) InitSession(sessionID string, salt []byte, payload Ini
 			now := sm.nowFunc()
 			if existing.state == sessionClosed {
 				existing.mu.Unlock()
-				// Concurrent close finished; retry map insertion.
 				continue
 			}
 			if existing.state == sessionCompleting {
@@ -423,14 +469,13 @@ func (sm *SessionManager) InitSession(sessionID string, salt []byte, payload Ini
 			return nil, nil, ErrSessionConflict
 		}
 
-		// Step 2: create unique staging directory on disk before publishing into map.
 		now := sm.nowFunc()
-		dir := filepath.Join(sm.stagingDir, sessionID+"-"+randomHexSuffix(6))
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		dir := filepath.Join(sm.stagingDir, sessionID+"-"+randomHexSuffix(8))
+		if err := os.Mkdir(dir, 0o700); err != nil {
 			return nil, nil, fmt.Errorf("create session dir: %w", err)
 		}
 		partPath := filepath.Join(dir, "archive.tar.gz.part")
-		pf, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		pf, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o600)
 		if err != nil {
 			_ = os.RemoveAll(dir)
 			return nil, nil, fmt.Errorf("create staging archive file: %w", err)
@@ -479,8 +524,12 @@ func (sm *SessionManager) InitSession(sessionID string, salt []byte, payload Ini
 			bitsetPath:    bitsetPath,
 		}
 
-		// Step 3: atomically insert into sm.sessions checking quotas and concurrent races.
 		sm.mu.Lock()
+		if exp, alreadyDone := sm.completedIDs[sessionID]; alreadyDone && sm.nowFunc().Before(exp) {
+			sm.mu.Unlock()
+			_ = removeSessionDirSafely(dir)
+			return nil, nil, ErrSessionConflict
+		}
 		if _, raced := sm.sessions[sessionID]; raced {
 			sm.mu.Unlock()
 			_ = removeSessionDirSafely(dir)
@@ -530,7 +579,7 @@ func (sm *SessionManager) lookupSession(sessionID string) (*activeSession, error
 	return sess, nil
 }
 
-// ValidateChunkTarget checks session existence and chunk index bounds BEFORE reading large request bodies.
+// ValidateChunkTarget checks session existence and chunk index bounds (called ONLY AFTER HMAC auth).
 func (sm *SessionManager) ValidateChunkTarget(sessionID string, chunkIndex int) error {
 	sess, err := sm.lookupSession(sessionID)
 	if err != nil {
@@ -623,7 +672,13 @@ func (sm *SessionManager) PutChunk(sessionID string, chunkIndex int, sealedBody 
 		return nil, fmt.Errorf("%w: got %d, expected %d", ErrChunkSizeInvalid, len(plaintext), expectedLen)
 	}
 
-	// Open WITHOUT O_CREATE so a deleted/corrupted staging file fails loudly instead of creating a sparse hole.
+	// Verify partPath is still a regular non-symlink file before writing.
+	pInfo, statErr := os.Lstat(sess.partPath)
+	if statErr != nil || !pInfo.Mode().IsRegular() {
+		sess.mu.Unlock()
+		return nil, fmt.Errorf("staging file missing or invalid")
+	}
+
 	f, err := os.OpenFile(sess.partPath, os.O_WRONLY, 0o600)
 	if err != nil {
 		sess.mu.Unlock()
@@ -674,13 +729,13 @@ func (sm *SessionManager) PutChunk(sessionID string, chunkIndex int, sealedBody 
 }
 
 // CompleteSession verifies all chunks and archive SHA-256, extracts plaintext snapshot into same-filesystem
-// vault staging dir, atomically publishes under per-vault lock, caches an idempotent receipt, and cleans up staging.
+// vault staging dir with bounded extraction concurrency, atomically publishes under per-vault lock,
+// persists completed sessionID against post-restart replay, caches an idempotent receipt, and cleans up staging.
 func (sm *SessionManager) CompleteSession(ctx context.Context, sessionID string) (*CompletePayload, []byte, error) {
 	if !sessionIDRe.MatchString(sessionID) {
 		return nil, nil, ErrSessionNotFound
 	}
 
-	// Check idempotent completion receipt cache first (handles client retries after network disconnect).
 	sm.mu.RLock()
 	if receipt, ok := sm.completed[sessionID]; ok && sm.nowFunc().Before(receipt.expiresAt) {
 		sm.mu.RUnlock()
@@ -694,7 +749,14 @@ func (sm *SessionManager) CompleteSession(ctx context.Context, sessionID string)
 		return nil, nil, ErrSessionNotFound
 	}
 
-	// Transition session into completing state under sess.mu, then release lock during heavy disk I/O.
+	// Cap concurrent heavy extractions to prevent memory/disk I/O exhaustion.
+	select {
+	case sm.extractSem <- struct{}{}:
+		defer func() { <-sm.extractSem }()
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+
 	sess.mu.Lock()
 	if sess.state == sessionClosed {
 		sess.mu.Unlock()
@@ -734,8 +796,8 @@ func (sm *SessionManager) CompleteSession(ctx context.Context, sessionID string)
 	}
 
 	// 1. Verify file size and SHA-256 checksum
-	st, err := os.Stat(partPath)
-	if err != nil {
+	st, err := os.Lstat(partPath)
+	if err != nil || !st.Mode().IsRegular() {
 		revertToUploading()
 		return nil, nil, fmt.Errorf("stat staged archive: %w", err)
 	}
@@ -753,14 +815,14 @@ func (sm *SessionManager) CompleteSession(ctx context.Context, sessionID string)
 		return nil, nil, fmt.Errorf("%w: got %s, expected %s", ErrChecksumMismatch, actualHash, meta.ArchiveSHA256)
 	}
 
-	// 2. Extract safely inside <backupDir>/<safeVault>/.tmp-<id>-<rand> so final os.Rename is always same-filesystem (no EXDEV).
+	// 2. Extract safely inside <backupDir>/<safeVault>/.tmp-<id>-<rand8> using os.OpenRoot.
 	safeVault := SanitizeVaultName(meta.VaultName)
 	vaultDir := filepath.Join(sm.cfg.BackupDir, safeVault)
-	if err := os.MkdirAll(vaultDir, 0o755); err != nil {
+	if err := ensureNonSymlinkDir(vaultDir); err != nil {
 		revertToUploading()
-		return nil, nil, fmt.Errorf("create vault dir: %w", err)
+		return nil, nil, fmt.Errorf("verify vault dir: %w", err)
 	}
-	extractedDir := filepath.Join(vaultDir, ".tmp-"+sessionID+"-"+randomHexSuffix(4))
+	extractedDir := filepath.Join(vaultDir, ".tmp-"+sessionID+"-"+randomHexSuffix(8))
 	stats, err := ExtractTarGzSafe(ctx, partPath, extractedDir, sm.cfg.MaxExtractedBytes(), sm.cfg.MaxFiles)
 	if err != nil {
 		_ = os.RemoveAll(extractedDir)
@@ -768,7 +830,7 @@ func (sm *SessionManager) CompleteSession(ctx context.Context, sessionID string)
 		return nil, nil, fmt.Errorf("extract archive: %w", err)
 	}
 
-	// 3. Serialize PublishSnapshot + PruneSnapshots per vault (no nested locks held).
+	// 3. Serialize PublishSnapshot + PruneSnapshots per vault.
 	vaultMu := sm.getVaultLock(safeVault)
 	vaultMu.Lock()
 	snapshotName, pruned, pubErr := PublishSnapshot(
@@ -797,7 +859,7 @@ func (sm *SessionManager) CompleteSession(ctx context.Context, sessionID string)
 		PrunedSnapshots: pruned,
 	}
 
-	// 4. Mark session closed, cache idempotent completion receipt, delete staging dir safely.
+	// 4. Mark closed, clean staging, cache idempotent receipt & persist completed sessionID.
 	sess.mu.Lock()
 	sess.state = sessionClosed
 	sess.mu.Unlock()
@@ -806,6 +868,7 @@ func (sm *SessionManager) CompleteSession(ctx context.Context, sessionID string)
 		log.Printf("[warn] failed to remove staging dir %q: %v", sessDir, err)
 	}
 
+	now := sm.nowFunc()
 	sm.mu.Lock()
 	if sm.sessions[sessionID] == sess {
 		delete(sm.sessions, sessionID)
@@ -813,8 +876,10 @@ func (sm *SessionManager) CompleteSession(ctx context.Context, sessionID string)
 	sm.completed[sessionID] = completedReceipt{
 		payload:   result,
 		encKey:    append([]byte(nil), encKeyCopy...),
-		expiresAt: sm.nowFunc().Add(CompletedReceiptTTL),
+		expiresAt: now.Add(CompletedReceiptTTL),
 	}
+	sm.completedIDs[sessionID] = now.Add(CompletedReplayGuardTTL)
+	sm.persistCompletedIDsLocked()
 	sm.mu.Unlock()
 
 	return &result, encKeyCopy, nil
@@ -848,8 +913,7 @@ func (sm *SessionManager) AbortSession(sessionID string) error {
 	return rmErr
 }
 
-// CleanupExpired deletes staging sessions inactive longer than SessionTTL and prunes expired completion receipts.
-// Never nests sm.mu and sess.mu.
+// CleanupExpired deletes staging sessions inactive longer than SessionTTL and prunes expired caches.
 func (sm *SessionManager) CleanupExpired() int {
 	now := sm.nowFunc()
 
@@ -890,6 +954,16 @@ func (sm *SessionManager) CleanupExpired() int {
 		if !now.Before(rec.expiresAt) {
 			delete(sm.completed, id)
 		}
+	}
+	dirtyCompletedIDs := false
+	for id, exp := range sm.completedIDs {
+		if !now.Before(exp) {
+			delete(sm.completedIDs, id)
+			dirtyCompletedIDs = true
+		}
+	}
+	if dirtyCompletedIDs {
+		sm.persistCompletedIDsLocked()
 	}
 	sm.mu.Unlock()
 

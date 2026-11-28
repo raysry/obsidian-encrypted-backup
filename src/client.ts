@@ -2,12 +2,15 @@ import * as http from "node:http";
 import * as https from "node:https";
 import {
   CryptoEngine,
+  HEADER_CONTENT_SHA256,
   HEADER_NONCE,
+  HEADER_RESP_SIGNATURE,
   HEADER_SIGNATURE,
   HEADER_TIMESTAMP,
   decryptAESGCM,
   encryptAESGCM,
   randomNonceHex,
+  sha256Hex,
 } from "./crypto.ts";
 import { AbortError, RateLimiter } from "./ratelimiter.ts";
 import type {
@@ -16,22 +19,43 @@ import type {
   SessionStatusPayload,
 } from "./types.ts";
 
-const MAX_RESPONSE_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB cap against misconfigured servers
+const MAX_RESPONSE_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
-const COMPLETE_TIMEOUT_MS = 15 * 60 * 1000; // 15 min for large NAS extraction
-const ABORT_TIMEOUT_MS = 5_000; // 5s best-effort abort
+const COMPLETE_TIMEOUT_MS = 15 * 60 * 1000;
+const ABORT_TIMEOUT_MS = 5_000;
+
+export function sanitizeDisplayText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== "string") return "";
+  let out = "";
+  for (let i = 0; i < raw.length && out.length < maxLen; i++) {
+    const code = raw.charCodeAt(i);
+    const isControl = code < 0x20 || (code >= 0x7f && code <= 0x9f);
+    const isBidiOverride =
+      (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069);
+    out += isControl || isBidiOverride ? " " : raw[i];
+  }
+  return out.trim().slice(0, maxLen);
+}
 
 export class BackupClientError extends Error {
   readonly code: string;
   readonly statusCode: number;
   readonly retryable: boolean;
+  readonly authenticated: boolean;
 
-  constructor(message: string, code: string, statusCode = 0, retryable = false) {
+  constructor(
+    message: string,
+    code: string,
+    statusCode = 0,
+    retryable = false,
+    authenticated = false
+  ) {
     super(message);
     this.name = "BackupClientError";
     this.code = code;
     this.statusCode = statusCode;
     this.retryable = retryable;
+    this.authenticated = authenticated;
   }
 }
 
@@ -57,9 +81,12 @@ interface HttpResponse {
   body: Buffer;
 }
 
-const PERMANENT_TLS_CODES = new Set([
+const SELF_SIGNED_TLS_CODES = new Set([
   "DEPTH_ZERO_SELF_SIGNED_CERT",
   "SELF_SIGNED_CERT_IN_CHAIN",
+]);
+
+const OTHER_PERMANENT_TLS_CODES = new Set([
   "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
   "ERR_TLS_CERT_ALTNAME_INVALID",
   "CERT_HAS_EXPIRED",
@@ -68,7 +95,7 @@ const PERMANENT_TLS_CODES = new Set([
   "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
 ]);
 
-function normalizeServerBaseUrl(rawUrl: string): URL {
+export function normalizeServerBaseUrl(rawUrl: string): URL {
   const trimmed = rawUrl.trim().replace(/\/+$/, "");
   if (!trimmed) {
     throw new BackupClientError("Server URL is required.", "invalid_url", 0, false);
@@ -78,7 +105,7 @@ function normalizeServerBaseUrl(rawUrl: string): URL {
     parsed = new URL(trimmed);
   } catch {
     throw new BackupClientError(
-      `Invalid server URL: ${rawUrl} (example: http://192.168.1.100:8765)`,
+      "Invalid server URL format (example: http://127.0.0.1:8765 or https://backup.example.com).",
       "invalid_url",
       0,
       false
@@ -92,14 +119,40 @@ function normalizeServerBaseUrl(rawUrl: string): URL {
       false
     );
   }
+  if (parsed.username || parsed.password) {
+    throw new BackupClientError(
+      "Server URL must not contain embedded username or password credentials.",
+      "invalid_url",
+      0,
+      false
+    );
+  }
+  if (parsed.search || parsed.hash) {
+    throw new BackupClientError(
+      "Server URL must not contain query parameters or fragments.",
+      "invalid_url",
+      0,
+      false
+    );
+  }
   return parsed;
 }
 
-function mapNetworkError(err: NodeJS.ErrnoException): BackupClientError {
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const h = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h.startsWith("127.");
+  } catch {
+    return false;
+  }
+}
+
+function mapNetworkError(err: Error): BackupClientError {
   if (err instanceof BackupClientError) {
     return err;
   }
-  const code = err.code || "network_error";
+  const code = (err as NodeJS.ErrnoException).code || "network_error";
   if (code === "ECONNREFUSED") {
     return new BackupClientError(
       "Connection refused. Verify that the backup server is running and the URL/port is correct.",
@@ -124,75 +177,48 @@ function mapNetworkError(err: NodeJS.ErrnoException): BackupClientError {
       true
     );
   }
-  if (PERMANENT_TLS_CODES.has(code)) {
+  if (SELF_SIGNED_TLS_CODES.has(code)) {
     return new BackupClientError(
-      `TLS certificate verification failed (${code}). For self-signed certificates, enable "Skip TLS certificate verification" in settings.`,
+      `Self-signed TLS certificate detected (${code}). If this is your own self-signed server, enable "Skip TLS certificate verification" in settings.`,
       code,
       0,
       false
     );
   }
-  return new BackupClientError(`Network request failed: ${err.message}`, code, 0, true);
+  if (OTHER_PERMANENT_TLS_CODES.has(code)) {
+    return new BackupClientError(
+      `TLS certificate verification failed (${code}). Check your server certificate validity and hostname.`,
+      code,
+      0,
+      false
+    );
+  }
+  return new BackupClientError(
+    `Network request failed: ${sanitizeDisplayText(err.message, 200)}`,
+    code,
+    0,
+    true
+  );
 }
 
 function extractErrorCodeAndMsg(resp: HttpResponse): { code: string; serverMsg: string } {
-  let code = String(resp.headers["x-oeb-error"] || "server_error");
+  const hdrCode = resp.headers["x-oeb-error"];
+  let code = sanitizeDisplayText(typeof hdrCode === "string" ? hdrCode : "server_error", 64) || "server_error";
   let serverMsg = `HTTP ${resp.statusCode}`;
   try {
     const parsed = JSON.parse(resp.body.toString("utf8")) as {
-      code?: string;
-      error?: string;
+      code?: unknown;
+      error?: unknown;
     };
-    if (typeof parsed.code === "string" && parsed.code) code = parsed.code;
-    if (typeof parsed.error === "string" && parsed.error) serverMsg = parsed.error;
+    const parsedCode = sanitizeDisplayText(parsed.code, 64);
+    const parsedErr = sanitizeDisplayText(parsed.error, 256);
+    if (parsedCode) code = parsedCode;
+    if (parsedErr) serverMsg = parsedErr;
   } catch {
-    const txt = resp.body.toString("utf8").trim();
-    if (txt) serverMsg = txt.slice(0, 200);
+    const txt = sanitizeDisplayText(resp.body.toString("utf8"), 200);
+    if (txt) serverMsg = txt;
   }
   return { code, serverMsg };
-}
-
-function parseServerError(resp: HttpResponse): BackupClientError {
-  const { code, serverMsg } = extractErrorCodeAndMsg(resp);
-
-  if (code === "clock_skew") {
-    return new BackupClientError(
-      "System clock skew exceeds 5 minutes between client and server. Synchronize system clocks and retry.",
-      code,
-      resp.statusCode,
-      false
-    );
-  }
-  if (
-    resp.statusCode === 401 ||
-    code === "invalid_signature" ||
-    code === "decrypt_failed" ||
-    code === "chunk_decrypt_failed"
-  ) {
-    return new BackupClientError(
-      "Authentication or decryption failed. Verify that the encryption password matches the server.",
-      code,
-      resp.statusCode,
-      false
-    );
-  }
-  if (resp.statusCode === 404 && code === "session_not_found") {
-    return new BackupClientError(
-      "Upload session was not found on the server (it may have expired or been removed).",
-      code,
-      resp.statusCode,
-      false
-    );
-  }
-
-  const retryable =
-    resp.statusCode >= 500 || resp.statusCode === 429 || code === "session_completing";
-  return new BackupClientError(
-    `Server error (${resp.statusCode} ${code}): ${serverMsg}`,
-    code,
-    resp.statusCode,
-    retryable
-  );
 }
 
 function parseEncryptedEnvelope<T>(
@@ -326,7 +352,8 @@ export class BackupClient {
 
   constructor(config: ClientConfig) {
     this.baseUrl = normalizeServerBaseUrl(config.serverUrl);
-    this.crypto = config.crypto;
+    // Own an independent clone of the CryptoEngine so cache eviction never zeroizes our keys!
+    this.crypto = config.crypto.clone();
     this.allowInsecureTLS = Boolean(config.allowInsecureTLS);
     this.isHttps = this.baseUrl.protocol === "https:";
     this.agent = this.isHttps
@@ -345,6 +372,7 @@ export class BackupClient {
 
   destroy(): void {
     this.agent.destroy();
+    this.crypto.zeroize();
   }
 
   private buildFullPath(apiPath: string): string {
@@ -353,12 +381,78 @@ export class BackupClient {
   }
 
   private getCleanHostname(): string {
-    // Strip brackets from WHATWG URL IPv6 literals (e.g. "[::1]" -> "::1").
     const h = this.baseUrl.hostname;
     if (h.startsWith("[") && h.endsWith("]")) {
       return h.slice(1, -1);
     }
     return h;
+  }
+
+  private isAuthenticatedResponse(resp: HttpResponse, timestamp: string, nonce: string): boolean {
+    const rawSig = resp.headers[HEADER_RESP_SIGNATURE.toLowerCase()];
+    const sigHex = typeof rawSig === "string" ? rawSig : "";
+    if (!sigHex) return false;
+    return this.crypto.verifyResponseSignature(resp.statusCode, timestamp, nonce, resp.body, sigHex);
+  }
+
+  private parseServerError(resp: HttpResponse, timestamp: string, nonce: string): BackupClientError {
+    const { code, serverMsg } = extractErrorCodeAndMsg(resp);
+    const authenticated = this.isAuthenticatedResponse(resp, timestamp, nonce);
+
+    if (code === "clock_skew") {
+      return new BackupClientError(
+        "System clock skew exceeds 5 minutes between client and server. Synchronize system clocks and retry.",
+        code,
+        resp.statusCode,
+        false,
+        authenticated
+      );
+    }
+    if (
+      resp.statusCode === 401 ||
+      code === "invalid_signature" ||
+      code === "decrypt_failed" ||
+      code === "chunk_decrypt_failed"
+    ) {
+      return new BackupClientError(
+        "Authentication or decryption failed. Verify that the encryption password matches the server.",
+        code,
+        resp.statusCode,
+        false,
+        authenticated
+      );
+    }
+    if (resp.statusCode === 404 && code === "session_not_found") {
+      if (!authenticated) {
+        return new BackupClientError(
+          "Received unauthenticated 404 response (check reverse proxy or network tampering); local checkpoint was preserved.",
+          "unauthenticated_404",
+          resp.statusCode,
+          true,
+          false
+        );
+      }
+      return new BackupClientError(
+        "Upload session was not found on the server (it may have expired or been removed).",
+        code,
+        resp.statusCode,
+        false,
+        true
+      );
+    }
+
+    const retryable =
+      resp.statusCode >= 500 ||
+      resp.statusCode === 429 ||
+      code === "session_completing" ||
+      (!authenticated && resp.statusCode === 422);
+    return new BackupClientError(
+      `Server error (${resp.statusCode} ${code}): ${serverMsg}`,
+      code,
+      resp.statusCode,
+      retryable,
+      authenticated
+    );
   }
 
   private async sendSignedRequest(options: {
@@ -380,27 +474,27 @@ export class BackupClient {
 
     const timestamp = options.timestamp ?? String(Math.floor(Date.now() / 1000));
     const nonce = options.nonce ?? randomNonceHex();
-    const signature = this.crypto.computeRequestSignature(
+    const bodyHashHex = sha256Hex(body);
+    const signature = this.crypto.computeHeaderSignature(
       method,
       apiPath,
       timestamp,
       nonce,
-      body
+      body.length,
+      bodyHashHex
     );
 
     const headers: Record<string, string | number> = {
       [HEADER_TIMESTAMP]: timestamp,
       [HEADER_NONCE]: nonce,
+      [HEADER_CONTENT_SHA256]: bodyHashHex,
       [HEADER_SIGNATURE]: signature,
+      "Content-Length": body.length,
     };
-    if (body.length > 0 || (method !== "GET" && method !== "DELETE")) {
-      headers["Content-Length"] = body.length;
-    }
     if (contentType) {
       headers["Content-Type"] = contentType;
     }
 
-    // Separate socket idle timeout (fast dead-peer detection) from explicit overall deadline.
     const sliceIntervalMs = rateLimiter ? rateLimiter.getSliceIntervalMs() : 0;
     const idleTimeoutMs =
       options.overallTimeoutMs !== undefined
@@ -455,7 +549,6 @@ export class BackupClient {
       };
 
       req = (this.isHttps ? https : http).request(reqOptions, (res) => {
-        // Stop any still-running body writer on early response (e.g. 401/413/502).
         if (!req.writableEnded && !reqAbort.signal.aborted) {
           reqAbort.abort("early_response");
         }
@@ -557,7 +650,6 @@ export class BackupClient {
         done(() => reject(mapNetworkError(err)));
       });
 
-      // Stream body with per-request abort coupling so no zombie loop can outlive settlement.
       void (async () => {
         try {
           if (body.length > 0) {
@@ -597,7 +689,7 @@ export class BackupClient {
           } else if (err instanceof AbortError) {
             done(() => reject(err));
           } else {
-            done(() => reject(mapNetworkError(err as NodeJS.ErrnoException)));
+            done(() => reject(mapNetworkError(err instanceof Error ? err : new Error(String(err)))));
           }
         }
       })();
@@ -627,7 +719,7 @@ export class BackupClient {
     });
 
     if (resp.statusCode !== 200) {
-      throw parseServerError(resp);
+      throw this.parseServerError(resp, timestamp, nonce);
     }
 
     const aadResp = Buffer.from(`ping-resp:${timestamp}:${nonce}`, "utf8");
@@ -644,11 +736,11 @@ export class BackupClient {
     }
 
     let parsed: {
-      ok: boolean;
-      echo: string;
-      version: string;
-      max_snapshots: number;
-      server_time: string;
+      ok?: unknown;
+      echo?: unknown;
+      version?: unknown;
+      max_snapshots?: unknown;
+      server_time?: unknown;
     };
     try {
       parsed = JSON.parse(plainResp.toString("utf8")) as typeof parsed;
@@ -656,7 +748,7 @@ export class BackupClient {
       throw new BackupClientError("Invalid ping response JSON.", "invalid_response", resp.statusCode, false);
     }
 
-    if (!parsed.ok || parsed.echo !== echo) {
+    if (parsed.ok !== true || parsed.echo !== echo) {
       throw new BackupClientError(
         "Mutual server verification failed (echo mismatch).",
         "echo_mismatch",
@@ -667,9 +759,9 @@ export class BackupClient {
 
     return {
       ok: true,
-      version: parsed.version,
-      maxSnapshots: parsed.max_snapshots,
-      serverTime: parsed.server_time,
+      version: sanitizeDisplayText(parsed.version, 64) || "unknown",
+      maxSnapshots: typeof parsed.max_snapshots === "number" && Number.isFinite(parsed.max_snapshots) ? parsed.max_snapshots : 0,
+      serverTime: sanitizeDisplayText(parsed.server_time, 64),
       latencyMs: Math.round(performance.now() - start),
     };
   }
@@ -702,15 +794,21 @@ export class BackupClient {
     });
 
     if (resp.statusCode !== 200) {
-      throw parseServerError(resp);
+      sessionKey.fill(0);
+      throw this.parseServerError(resp, timestamp, nonce);
     }
 
-    const status = parseEncryptedEnvelope<SessionStatusPayload>(
-      resp,
-      sessionKey,
-      Buffer.from(`init-resp:${sessionId}:${timestamp}:${nonce}`, "utf8")
-    );
-    return { status, sessionKey };
+    try {
+      const status = parseEncryptedEnvelope<SessionStatusPayload>(
+        resp,
+        sessionKey,
+        Buffer.from(`init-resp:${sessionId}:${timestamp}:${nonce}`, "utf8")
+      );
+      return { status, sessionKey };
+    } catch (err) {
+      sessionKey.fill(0);
+      throw err;
+    }
   }
 
   async getSessionStatus(
@@ -727,13 +825,14 @@ export class BackupClient {
 
     if (resp.statusCode === 404) {
       const { code } = extractErrorCodeAndMsg(resp);
-      if (code === "session_not_found") {
+      // Only trust 404 session_not_found when cryptographically authenticated by the server!
+      if (code === "session_not_found" && this.isAuthenticatedResponse(resp, timestamp, nonce)) {
         return null;
       }
-      throw parseServerError(resp);
+      throw this.parseServerError(resp, timestamp, nonce);
     }
     if (resp.statusCode !== 200) {
-      throw parseServerError(resp);
+      throw this.parseServerError(resp, timestamp, nonce);
     }
 
     return parseEncryptedEnvelope<SessionStatusPayload>(
@@ -766,7 +865,7 @@ export class BackupClient {
     });
 
     if (resp.statusCode !== 200) {
-      throw parseServerError(resp);
+      throw this.parseServerError(resp, timestamp, nonce);
     }
 
     const ack = parseEncryptedEnvelope<{ ok: boolean; chunk_index: number }>(
@@ -798,14 +897,34 @@ export class BackupClient {
     });
 
     if (resp.statusCode !== 200) {
-      throw parseServerError(resp);
+      throw this.parseServerError(resp, timestamp, nonce);
     }
 
-    return parseEncryptedEnvelope<CompletePayload>(
+    const raw = parseEncryptedEnvelope<CompletePayload>(
       resp,
       sessionKey,
       Buffer.from(`complete:${sessionId}:${timestamp}:${nonce}`, "utf8")
     );
+
+    const pruned = Array.isArray(raw.pruned_snapshots)
+      ? raw.pruned_snapshots
+          .map((s) => sanitizeDisplayText(s, 128))
+          .filter((s) => s.length > 0)
+      : [];
+
+    return {
+      snapshot_name: sanitizeDisplayText(raw.snapshot_name, 128),
+      vault_dir: sanitizeDisplayText(raw.vault_dir, 128),
+      files_extracted:
+        typeof raw.files_extracted === "number" && Number.isFinite(raw.files_extracted)
+          ? raw.files_extracted
+          : 0,
+      bytes_extracted:
+        typeof raw.bytes_extracted === "number" && Number.isFinite(raw.bytes_extracted)
+          ? raw.bytes_extracted
+          : 0,
+      pruned_snapshots: pruned,
+    };
   }
 
   async abortSession(sessionId: string, signal?: AbortSignal): Promise<void> {
@@ -816,11 +935,11 @@ export class BackupClient {
       signal,
       overallTimeoutMs: ABORT_TIMEOUT_MS,
     });
-    if (resp.statusCode === 404) {
+    if (resp.statusCode === 404 && this.isAuthenticatedResponse(resp, timestamp, nonce)) {
       return;
     }
     if (resp.statusCode !== 200) {
-      throw parseServerError(resp);
+      throw this.parseServerError(resp, timestamp, nonce);
     }
     parseEncryptedEnvelope<{ ok: boolean }>(
       resp,

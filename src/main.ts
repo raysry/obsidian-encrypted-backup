@@ -3,6 +3,7 @@ import {
   checkResumableBackup,
   cleanupOrphanStagingFiles,
   getDefaultStagingDir,
+  isValidResumeStateSchema,
   runBackup,
   testServerConnection,
   type ResumeStateStore,
@@ -76,11 +77,10 @@ export default class EncryptedBackupPlugin extends Plugin implements ResumeState
     this.isUnloaded = false;
     await this.loadPluginData();
 
-    // Sweep any crash-orphaned staging archives in os.tmpdir()
     const adapter = this.app.vault.adapter;
     if (adapter instanceof FileSystemAdapter) {
       const stagingDir = getDefaultStagingDir(adapter.getBasePath(), this.manifest.id);
-      void cleanupOrphanStagingFiles(stagingDir, this.resumeState?.archivePath ?? null);
+      void cleanupOrphanStagingFiles(stagingDir, this.resumeState?.sessionId ?? null);
     }
 
     this.addRibbonIcon("cloud-upload", "Run one-shot vault backup", () => {
@@ -129,6 +129,8 @@ export default class EncryptedBackupPlugin extends Plugin implements ResumeState
     this.progressModal?.close();
     this.progressModal = null;
     this.statusBarEl = null;
+    // Clear in-memory password reference and zeroize cached derived keys on unload.
+    this.settings.password = "";
     clearCachedCryptoEngine();
   }
 
@@ -148,12 +150,12 @@ export default class EncryptedBackupPlugin extends Plugin implements ResumeState
   async loadPluginData(): Promise<void> {
     const loaded = (await this.loadData()) as Partial<PluginPersistedData> | null;
     this.settings = sanitizeLoadedSettings(loaded?.settings, this.app.vault.configDir);
-    this.resumeState = loaded?.resumeState ?? null;
+    this.resumeState = isValidResumeStateSchema(loaded?.resumeState) ? loaded.resumeState : null;
   }
 
   savePluginData(): Promise<void> {
-    // Serialize all disk writes through a queue so concurrent saves never overwrite newer state.
     const next = this.saveQueue.then(async () => {
+      if (this.isUnloaded) return;
       const payload: PluginPersistedData = {
         settings: { ...this.settings },
         resumeState: this.resumeState ? { ...this.resumeState } : null,
@@ -212,7 +214,6 @@ export default class EncryptedBackupPlugin extends Plugin implements ResumeState
   async triggerBackup(): Promise<void> {
     if (this.isUnloaded) return;
 
-    // Synchronous re-entrancy guard BEFORE any await.
     if (this.isRunning) {
       if (this.progressModal) {
         this.progressModal.openIfClosed();
@@ -237,6 +238,8 @@ export default class EncryptedBackupPlugin extends Plugin implements ResumeState
     const ac = new AbortController();
     this.abortController = ac;
 
+    const stagingDir = getDefaultStagingDir(adapter.getBasePath(), this.manifest.id);
+
     let lastProgress: BackupProgress = {
       phase: "scanning",
       message: "Preparing...",
@@ -256,6 +259,7 @@ export default class EncryptedBackupPlugin extends Plugin implements ResumeState
         const resumable = await checkResumableBackup(
           this.settings,
           this,
+          stagingDir,
           this.app.vault.getName(),
           ac.signal
         );
@@ -292,6 +296,7 @@ export default class EncryptedBackupPlugin extends Plugin implements ResumeState
         pluginDir: this.manifest.dir,
         settings: this.settings,
         store: this,
+        stagingRootDir: stagingDir,
         mode,
         signal: ac.signal,
         onProgress: (p) => {

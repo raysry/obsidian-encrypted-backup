@@ -3,62 +3,84 @@ import test from "node:test";
 import { IgnoreMatcher } from "../src/ignore.ts";
 import { DEFAULT_PLUGIN_ID, getDefaultIgnorePatterns } from "../src/types.ts";
 
-test("IgnoreMatcher unconditionally excludes own data.json (case-insensitive, custom pluginDir, ./ prefix)", () => {
+test("IgnoreMatcher unconditionally excludes own data.json (case-insensitive, NFD/NFC, sync conflicts, custom pluginDir)", () => {
   const matcher = new IgnoreMatcher({
     configDir: ".obsidian",
     includeConfigDir: true,
     patternsText: "",
     pluginId: DEFAULT_PLUGIN_ID,
-    pluginDir: ".obsidian/plugins/encrypted-backup-custom-install",
+    pluginDir: ".obsidian/plugins/caf\u00e9-backup", // NFC é
   });
 
-  // Standard path, mixed casing, and ./ prefix
   assert.equal(matcher.isIgnored(`.obsidian/plugins/${DEFAULT_PLUGIN_ID}/data.json`, false), true);
   assert.equal(matcher.isIgnored(`.Obsidian/Plugins/${DEFAULT_PLUGIN_ID}/Data.JSON`, false), true);
   assert.equal(matcher.isIgnored(`./.obsidian/plugins/${DEFAULT_PLUGIN_ID}/data.json`, false), true);
   assert.equal(matcher.isIgnored(`.obsidian/plugins/${DEFAULT_PLUGIN_ID}/resume.json`, false), true);
-  // Custom manifest.dir installation folder
+
+  // Security regression (H-5): sync-conflict & temp copies of data.json excluded
   assert.equal(
-    matcher.isIgnored(".obsidian/plugins/encrypted-backup-custom-install/data.json", false),
+    matcher.isIgnored(`.obsidian/plugins/${DEFAULT_PLUGIN_ID}/data (Conflicted Copy).json`, false),
+    true
+  );
+  assert.equal(
+    matcher.isIgnored(`.obsidian/plugins/${DEFAULT_PLUGIN_ID}/data.sync-conflict-2026.json`, false),
+    true
+  );
+  assert.equal(
+    matcher.isIgnored(`.obsidian/plugins/${DEFAULT_PLUGIN_ID}/data.json.bak`, false),
     true
   );
 
-  // Other plugins and manifest/main.js remain included
+  // Security regression (H-5): macOS NFD filename matches NFC configured pluginDir
+  assert.equal(
+    matcher.isIgnored(".obsidian/plugins/cafe\u0301-backup/data.json", false),
+    true
+  );
+
+  // Other plugins and own manifest remain included
   assert.equal(matcher.isIgnored(`.obsidian/plugins/${DEFAULT_PLUGIN_ID}/manifest.json`, false), false);
   assert.equal(matcher.isIgnored(".obsidian/plugins/other-plugin/data.json", false), false);
   assert.equal(matcher.isIgnored("notes/daily.md", false), false);
 });
 
-test("IgnoreMatcher handles custom configDir, ./ prefixes, repeated slashes, mid-segment **, and ReDoS", () => {
+test("IgnoreMatcher is immune to catastrophic ReDoS and handles case-insensitive rules", () => {
   const matcher = new IgnoreMatcher({
     configDir: ".my-cfg",
     includeConfigDir: true,
+    caseInsensitiveFs: true,
     patternsText: [
       getDefaultIgnorePatterns(".my-cfg"),
       "./drafts/",
       "foo//bar//",
+      "secrets/",
       "build**/out",
-      "**/**/**/**/**/deep-match.tmp",
+      "*a*a*a*a*a*a*a*a*a*a*b",
+      "**/*/**/*/**/*/**/*/**/*x",
     ].join("\n"),
   });
 
   assert.equal(matcher.isIgnored(".my-cfg/workspace.json", false), true);
   assert.equal(matcher.isIgnored(".my-cfg/app.json", false), false);
   assert.equal(matcher.isIgnored("drafts/wip.md", false), true);
-  assert.equal(matcher.isIgnored("sub/drafts/wip.md", false), false); // ./ anchored to root
+  assert.equal(matcher.isIgnored("sub/drafts/wip.md", false), false);
   assert.equal(matcher.isIgnored("foo/bar/a.md", false), true);
 
-  // Mid-segment **/ must NOT match missing slash ("buildout")
+  // Case-insensitive user rule on macOS/Windows
+  assert.equal(matcher.isIgnored("Secrets/keys.txt", false), true);
+
+  // Mid-segment ** does not cross slash
   assert.equal(matcher.isIgnored("buildout", false), false);
   assert.equal(matcher.isIgnored("build-v2/out", false), true);
 
-  // ReDoS guard: long non-matching path must return instantaneously
-  const start = performance.now();
-  assert.equal(matcher.isIgnored(`${"a/".repeat(40)}not-matching.md`, false), false);
-  assert.ok(performance.now() - start < 50, "IgnoreMatcher took too long (possible ReDoS)");
+  // Security regression (M-3): extreme adversarial ReDoS inputs complete in < 20ms
+  const t0 = performance.now();
+  assert.equal(matcher.isIgnored("a".repeat(60) + "c", false), false);
+  assert.equal(matcher.isIgnored("a/".repeat(40) + "not-y", false), false);
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 20, `IgnoreMatcher took ${elapsed.toFixed(1)}ms (possible ReDoS)`);
 });
 
-test("IgnoreMatcher excludes entire configDir when includeConfigDir is false (case-insensitive on macOS/Win)", () => {
+test("IgnoreMatcher excludes entire configDir when includeConfigDir is false", () => {
   const matcher = new IgnoreMatcher({
     configDir: ".obsidian",
     includeConfigDir: false,

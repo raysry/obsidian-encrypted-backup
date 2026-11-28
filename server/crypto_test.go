@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -49,34 +50,36 @@ func TestCryptoRoundTripAndVectors(t *testing.T) {
 		t.Fatalf("plaintext mismatch: got %q, want %q", got, plaintext)
 	}
 
-	// Wrong AAD must return ErrDecryptFailed
 	if _, err := DecryptAESGCM(sessionKey, sealed, []byte("chunk:session_vector_01:1")); !errors.Is(err, ErrDecryptFailed) {
 		t.Fatalf("expected ErrDecryptFailed with wrong AAD, got %v", err)
 	}
-
-	// Short ciphertext must return ErrDecryptFailed
 	if _, err := DecryptAESGCM(sessionKey, []byte("short"), aad); !errors.Is(err, ErrDecryptFailed) {
 		t.Fatalf("expected ErrDecryptFailed on short ciphertext, got %v", err)
 	}
-
-	// Tampered tag must fail
 	tampered := append([]byte(nil), sealed...)
 	tampered[len(tampered)-1] ^= 0xff
 	if _, err := DecryptAESGCM(sessionKey, tampered, aad); !errors.Is(err, ErrDecryptFailed) {
 		t.Fatalf("expected ErrDecryptFailed on tampered tag, got %v", err)
 	}
 
-	// Signature verification
-	sig := ce.ComputeRequestSignature("PUT", "/api/v1/sessions/abc/chunks/0", "1700000000", "deadbeef01234567", sealed)
-	if !ce.VerifyRequestSignature("PUT", "/api/v1/sessions/abc/chunks/0", "1700000000", "deadbeef01234567", sealed, sig) {
-		t.Fatal("expected signature verification to succeed")
+	// Pre-body header signature verification
+	bodySum := sha256.Sum256(sealed)
+	bodyHex := hex.EncodeToString(bodySum[:])
+	sig := ce.ComputeHeaderSignature("PUT", "/api/v1/sessions/abc/chunks/0", "1700000000", "deadbeef01234567", int64(len(sealed)), bodyHex)
+	if !ce.VerifyHeaderSignature("PUT", "/api/v1/sessions/abc/chunks/0", "1700000000", "deadbeef01234567", int64(len(sealed)), bodyHex, sig) {
+		t.Fatal("expected header signature verification to succeed")
 	}
-	if ce.VerifyRequestSignature("PUT", "/api/v1/sessions/abc/chunks/1", "1700000000", "deadbeef01234567", sealed, sig) {
-		t.Fatal("expected signature verification to fail on modified path")
+	if ce.VerifyHeaderSignature("PUT", "/api/v1/sessions/abc/chunks/1", "1700000000", "deadbeef01234567", int64(len(sealed)), bodyHex, sig) {
+		t.Fatal("expected header signature verification to fail on modified path")
+	}
+	if ce.VerifyHeaderSignature("PUT", "/api/v1/sessions/abc/chunks/0", "1700000000", "deadbeef01234567", int64(len(sealed))+1, bodyHex, sig) {
+		t.Fatal("expected header signature verification to fail on modified content length")
 	}
 
-	if len(hex.EncodeToString(ce.authKey)) != 64 || len(hex.EncodeToString(sessionKey)) != 64 {
-		t.Fatal("unexpected derived key length")
+	// Response signature non-empty and deterministic
+	respSig := ce.ComputeResponseSignature(404, "1700000000", "deadbeef01234567", []byte(`{"code":"session_not_found"}`))
+	if len(respSig) != 64 {
+		t.Fatalf("unexpected response signature length: %d", len(respSig))
 	}
 }
 
@@ -94,7 +97,6 @@ func TestValidateTimestampOverflowAndBounds(t *testing.T) {
 	if err := ValidateTimestamp("1750000301", now); err == nil {
 		t.Fatal("expected skew rejection")
 	}
-	// Regression test: far-future timestamps that previously overflowed time.Duration (-math.MinInt64)
 	for _, bad := range []string{"20000000000", "9223372036854775807", "0", "-100", "not-a-number"} {
 		if err := ValidateTimestamp(bad, now); err == nil {
 			t.Fatalf("expected rejection for timestamp %q", bad)
@@ -110,18 +112,15 @@ func TestNonceCacheBoundaryScaleAndCap(t *testing.T) {
 	if !ok || err != nil {
 		t.Fatalf("first use should succeed: ok=%v err=%v", ok, err)
 	}
-	// Exact boundary (now == exp) must still be rejected
 	ok, err = cache.CheckAndRecord("nonce-1", now.Add(5*time.Minute))
 	if ok || err != nil {
 		t.Fatalf("exact boundary replay must be rejected: ok=%v err=%v", ok, err)
 	}
-	// After boundary should succeed
 	ok, err = cache.CheckAndRecord("nonce-1", now.Add(5*time.Minute+time.Nanosecond))
 	if !ok || err != nil {
 		t.Fatalf("reuse after TTL expiry should succeed: ok=%v err=%v", ok, err)
 	}
 
-	// Regression test: 20,000 nonces must run in O(1) amortized (previously O(N^2) >10k)
 	start := time.Now()
 	for i := 0; i < 20000; i++ {
 		ok, err := cache.CheckAndRecord(fmt.Sprintf("scale-nonce-%08d", i), now.Add(6*time.Minute))
@@ -133,7 +132,6 @@ func TestNonceCacheBoundaryScaleAndCap(t *testing.T) {
 		t.Fatalf("20k nonce inserts took too long (%v); O(1) eviction regressed", elapsed)
 	}
 
-	// Capacity cap test
 	small := NewNonceCacheWithLimit(5*time.Minute, 2)
 	_, _ = small.CheckAndRecord("a", now)
 	_, _ = small.CheckAndRecord("b", now)

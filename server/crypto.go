@@ -30,13 +30,16 @@ const (
 	GCMTagSize   = 16
 
 	MaxClockSkew = 5 * time.Minute
-	// NonceCacheTTL exceeds 2*MaxClockSkew + max slow-body read window to prevent slow-trickle replay.
-	NonceCacheTTL        = 25 * time.Minute
+	// Because header HMAC & nonce checks run BEFORE reading r.Body, replay window is strictly 2*MaxClockSkew (10m).
+	// NonceCacheTTL = 15m strictly exceeds 2*MaxClockSkew with safety margin.
+	NonceCacheTTL        = 15 * time.Minute
 	MaxNonceCacheEntries = 250000
 
-	HeaderTimestamp = "X-OEB-Timestamp"
-	HeaderNonce     = "X-OEB-Nonce"
-	HeaderSignature = "X-OEB-Signature"
+	HeaderTimestamp     = "X-OEB-Timestamp"
+	HeaderNonce         = "X-OEB-Nonce"
+	HeaderContentSHA256 = "X-OEB-Content-SHA256"
+	HeaderSignature     = "X-OEB-Signature"
+	HeaderRespSignature = "X-OEB-Resp-Signature"
 )
 
 var (
@@ -90,27 +93,35 @@ func (ce *CryptoEngine) DeriveSessionKey(sessionSalt []byte, sessionID string) (
 	return hkdf.Key(sha256.New, ce.masterKey, sessionSalt, SessionEncPref+sessionID, KeyLength)
 }
 
-// ComputeRequestSignature calculates HMAC-SHA256 over the canonical request fields.
-func (ce *CryptoEngine) ComputeRequestSignature(method, path, timestamp, nonce string, body []byte) string {
-	bodySum := sha256.Sum256(body)
-	canonical := method + "\n" + path + "\n" + timestamp + "\n" + nonce + "\n" + hex.EncodeToString(bodySum[:])
+// ComputeHeaderSignature calculates HMAC-SHA256 over the canonical request headers (allowing pre-body auth).
+func (ce *CryptoEngine) ComputeHeaderSignature(method, path, timestamp, nonce string, contentLength int64, bodySHA256Hex string) string {
+	canonical := method + "\n" + path + "\n" + timestamp + "\n" + nonce + "\n" + strconv.FormatInt(contentLength, 10) + "\n" + bodySHA256Hex
 	mac := hmac.New(sha256.New, ce.authKey)
 	mac.Write([]byte(canonical))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// VerifyRequestSignature validates HMAC signature using constant-time comparison.
-func (ce *CryptoEngine) VerifyRequestSignature(method, path, timestamp, nonce string, body []byte, providedHex string) bool {
-	if len(providedHex) != sha256.Size*2 {
+// VerifyHeaderSignature validates the request HMAC signature using constant-time comparison.
+func (ce *CryptoEngine) VerifyHeaderSignature(method, path, timestamp, nonce string, contentLength int64, bodySHA256Hex, providedHex string) bool {
+	if len(providedHex) != sha256.Size*2 || len(bodySHA256Hex) != sha256.Size*2 {
 		return false
 	}
 	provided, err := hex.DecodeString(providedHex)
 	if err != nil || len(provided) != sha256.Size {
 		return false
 	}
-	expectedHex := ce.ComputeRequestSignature(method, path, timestamp, nonce, body)
+	expectedHex := ce.ComputeHeaderSignature(method, path, timestamp, nonce, contentLength, bodySHA256Hex)
 	expected, _ := hex.DecodeString(expectedHex)
 	return hmac.Equal(provided, expected)
+}
+
+// ComputeResponseSignature authenticates HTTP responses (including error responses) bound to the request ts & nonce.
+func (ce *CryptoEngine) ComputeResponseSignature(statusCode int, reqTimestamp, reqNonce string, respBody []byte) string {
+	sum := sha256.Sum256(respBody)
+	canonical := "resp\n" + strconv.Itoa(statusCode) + "\n" + reqTimestamp + "\n" + reqNonce + "\n" + hex.EncodeToString(sum[:])
+	mac := hmac.New(sha256.New, ce.authKey)
+	mac.Write([]byte(canonical))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // EncryptAESGCM encrypts plaintext into: nonce (12 bytes) || ciphertext || tag (16 bytes).
@@ -173,7 +184,7 @@ type nonceItem struct {
 	exp   time.Time
 }
 
-// NonceCache tracks recently seen request nonces in O(1) amortized time using a FIFO expiry queue.
+// NonceCache tracks recently seen request nonces in O(1) amortized time using a monotonic FIFO expiry queue.
 type NonceCache struct {
 	mu         sync.Mutex
 	entries    map[string]time.Time
@@ -212,7 +223,6 @@ func (nc *NonceCache) evictExpiredLocked(now time.Time) {
 		nc.head++
 	}
 
-	// Compact queue slice when head advances past half or reaches end.
 	if nc.head > 0 && (nc.head == len(nc.queue) || nc.head*2 >= len(nc.queue)) {
 		remaining := len(nc.queue) - nc.head
 		if remaining == 0 {
@@ -226,7 +236,6 @@ func (nc *NonceCache) evictExpiredLocked(now time.Time) {
 		}
 	}
 
-	// Reclaim Go map backing buckets after large bursts drain.
 	if len(nc.entries) == 0 && nc.peakSize > 4096 {
 		nc.entries = make(map[string]time.Time)
 		nc.peakSize = 0
@@ -241,7 +250,6 @@ func (nc *NonceCache) CheckAndRecord(nonce string, now time.Time) (bool, error) 
 
 	nc.evictExpiredLocked(now)
 
-	// Closed boundary: reject whenever now <= exp (!now.After(exp)).
 	if exp, exists := nc.entries[nonce]; exists && !now.After(exp) {
 		return false, nil
 	}
@@ -267,7 +275,6 @@ func (nc *NonceCache) Cleanup(now time.Time) {
 }
 
 // ValidateTimestamp checks that the Unix timestamp string is within [-MaxClockSkew, +MaxClockSkew] of now.
-// Uses time.Time comparisons directly to avoid signed int64 duration overflow on far-future timestamps.
 func ValidateTimestamp(tsStr string, now time.Time) error {
 	ts, err := strconv.ParseInt(tsStr, 10, 64)
 	if err != nil {
@@ -277,9 +284,7 @@ func ValidateTimestamp(tsStr string, now time.Time) error {
 		return errors.New("timestamp out of range")
 	}
 	reqTime := time.Unix(ts, 0)
-	earliest := now.Add(-MaxClockSkew)
-	latest := now.Add(MaxClockSkew)
-	if reqTime.Before(earliest) || reqTime.After(latest) {
+	if reqTime.Before(now.Add(-MaxClockSkew)) || reqTime.After(now.Add(MaxClockSkew)) {
 		return fmt.Errorf("timestamp skew exceeds allowed %v", MaxClockSkew)
 	}
 	return nil

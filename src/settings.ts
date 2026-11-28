@@ -1,5 +1,11 @@
-import { App, Notice, PluginSettingTab, Setting } from "obsidian";
-import { discardResumableBackup, testServerConnection } from "./backupManager.ts";
+import { App, FileSystemAdapter, Notice, PluginSettingTab, Setting } from "obsidian";
+import {
+  discardResumableBackup,
+  getDefaultStagingDir,
+  isValidResumeStateSchema,
+  testServerConnection,
+} from "./backupManager.ts";
+import { isLoopbackUrl } from "./client.ts";
 import { formatBytes } from "./progressModal.ts";
 import { getDefaultIgnorePatterns } from "./types.ts";
 import type EncryptedBackupPlugin from "./main.ts";
@@ -30,6 +36,12 @@ export class BackupSettingTab extends PluginSettingTab {
     }, 300);
   }
 
+  private getStagingDir(): string {
+    const adapter = this.app.vault.adapter;
+    const basePath = adapter instanceof FileSystemAdapter ? adapter.getBasePath() : this.app.vault.getName();
+    return getDefaultStagingDir(basePath, this.plugin.manifest.id);
+  }
+
   hide(): void {
     this.isMounted = false;
     if (this.pingAbort) {
@@ -55,29 +67,54 @@ export class BackupSettingTab extends PluginSettingTab {
     const configDir = this.app.vault.configDir;
     const pluginId = this.plugin.manifest.id;
 
-    // Server URL
-    new Setting(containerEl)
+    // Server URL + non-loopback HTTP security notice
+    const urlSetting = new Setting(containerEl)
       .setName("Server URL")
       .setDesc(
         "HTTP or HTTPS address of your self-hosted Go backup server (reverse-proxy subpaths such as https://nas.local/backup are supported)."
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder("http://192.168.1.100:8765")
-          .setValue(this.plugin.settings.serverUrl)
-          .onChange((value) => {
-            this.plugin.settings.serverUrl = value.trim();
-            this.scheduleSave();
-          })
       );
+    const httpWarnEl = urlSetting.descEl.createDiv({ cls: "oeb-input-error oeb-hidden" });
+    const updateHttpWarning = (url: string) => {
+      const trimmed = url.trim();
+      const nonLoopbackHttp = trimmed.toLowerCase().startsWith("http://") && !isLoopbackUrl(trimmed);
+      httpWarnEl.toggleClass("oeb-hidden", !nonLoopbackHttp);
+      if (nonLoopbackHttp) {
+        httpWarnEl.setText(
+          "Plain HTTP over non-loopback networks relies on payload encryption; use HTTPS (e.g. Caddy/Nginx) and a strong >= 16-character password for untrusted networks."
+        );
+      }
+    };
+    updateHttpWarning(this.plugin.settings.serverUrl);
 
-    // Encryption Password (with show/hide toggle)
+    urlSetting.addText((text) =>
+      text
+        .setPlaceholder("http://127.0.0.1:8765")
+        .setValue(this.plugin.settings.serverUrl)
+        .onChange((value) => {
+          this.plugin.settings.serverUrl = value.trim();
+          updateHttpWarning(this.plugin.settings.serverUrl);
+          this.scheduleSave();
+        })
+    );
+
+    // Encryption Password (with show/hide toggle + strength hint)
     let pwdInputEl: HTMLInputElement | null = null;
-    new Setting(containerEl)
+    const pwdSetting = new Setting(containerEl)
       .setName("Encryption password")
       .setDesc(
-        `Shared password configured on your Go server for end-to-end AES-256-GCM encryption and HMAC signing. This plugin's own ${configDir}/plugins/${pluginId}/data.json is always excluded from backups.`
-      )
+        `Shared password configured on your Go server (minimum 8 characters; 16+ recommended). This plugin's own ${configDir}/plugins/${pluginId}/data.json is always excluded from backups.`
+      );
+    const pwdWarnEl = pwdSetting.descEl.createDiv({ cls: "oeb-input-error oeb-hidden" });
+    const updatePwdWarning = (pwd: string) => {
+      const tooShort = pwd.length > 0 && pwd.length < 8;
+      pwdWarnEl.toggleClass("oeb-hidden", !tooShort);
+      if (tooShort) {
+        pwdWarnEl.setText("Password must be at least 8 characters long (16+ random characters recommended).");
+      }
+    };
+    updatePwdWarning(this.plugin.settings.password);
+
+    pwdSetting
       .addText((text) => {
         pwdInputEl = text.inputEl;
         text.inputEl.type = "password";
@@ -87,6 +124,7 @@ export class BackupSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.password)
           .onChange((value) => {
             this.plugin.settings.password = value;
+            updatePwdWarning(value);
             this.scheduleSave();
           });
       })
@@ -248,7 +286,7 @@ export class BackupSettingTab extends PluginSettingTab {
         })
       );
 
-    // Ignore patterns (uses Obsidian TextArea which listens to "input" + flushed on hide())
+    // Ignore patterns
     new Setting(containerEl)
       .setName("Ignore patterns")
       .setDesc("One rule per line (# for comments, trailing / for directories, * and ** wildcards).")
@@ -288,7 +326,7 @@ export class BackupSettingTab extends PluginSettingTab {
     // Pending Resume State Section
     const resume = this.plugin.getResumeState();
     const running = this.plugin.isBackupRunning();
-    if (resume) {
+    if (resume && isValidResumeStateSchema(resume)) {
       new Setting(containerEl).setName("Pending resumable backup").setHeading();
 
       const box = containerEl.createDiv({ cls: "oeb-resume-box" });
@@ -324,25 +362,27 @@ export class BackupSettingTab extends PluginSettingTab {
           )
           .addButton((btn) => {
             btn.buttonEl.addClass("mod-warning");
-            return btn
-              .setButtonText("Discard checkpoint")
-              .onClick(() => {
-                if (this.isDiscarding || this.plugin.isBackupRunning()) return;
-                this.isDiscarding = true;
-                btn.setDisabled(true);
-                btn.setButtonText("Discarding...");
-                void (async () => {
-                  try {
-                    await discardResumableBackup(this.plugin.settings, this.plugin);
-                    new Notice("Discarded unfinished backup checkpoint.");
-                  } finally {
-                    this.isDiscarding = false;
-                    if (this.isMounted) {
-                      this.display();
-                    }
+            return btn.setButtonText("Discard checkpoint").onClick(() => {
+              if (this.isDiscarding || this.plugin.isBackupRunning()) return;
+              this.isDiscarding = true;
+              btn.setDisabled(true);
+              btn.setButtonText("Discarding...");
+              void (async () => {
+                try {
+                  await discardResumableBackup(
+                    this.plugin.settings,
+                    this.plugin,
+                    this.getStagingDir()
+                  );
+                  new Notice("Discarded unfinished backup checkpoint.");
+                } finally {
+                  this.isDiscarding = false;
+                  if (this.isMounted) {
+                    this.display();
                   }
-                })();
-              });
+                }
+              })();
+            });
           });
       }
     }

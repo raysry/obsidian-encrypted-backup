@@ -1,56 +1,106 @@
 import { DEFAULT_PLUGIN_ID } from "./types.ts";
 
+const MAX_IGNORE_RULES = 2000;
+const MAX_PATTERN_LENGTH = 512;
+
 interface CompiledRule {
   dirOnly: boolean;
-  regex: RegExp;
+  anchored: boolean;
+  segments: string[];
 }
 
-function escapeRegexChar(ch: string): string {
-  return ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function normalizePosixRelPath(p: string): string {
-  return p
-    .replace(/\\/g, "/")
+function normalizePosixRelPath(p: string, isWindows: boolean): string {
+  const slashNorm = isWindows ? p.replace(/\\/g, "/") : p;
+  return slashNorm
+    .normalize("NFC")
     .replace(/\/+/g, "/")
     .replace(/^(?:\.\/)+/, "")
     .replace(/^\/+|\/+$/g, "");
 }
 
-function globToRegexSource(rawGlob: string): string {
-  // Collapse redundant wildcards to avoid catastrophic regex backtracking (ReDoS).
-  const glob = rawGlob
-    .replace(/\*{3,}/g, "**")
-    .replace(/(?:\*\*\/){2,}/g, "**/");
+/**
+ * Deterministic O(N * M) single-segment wildcard matcher (* and ?) with zero regex backtracking.
+ */
+function matchSegmentWildcard(pattern: string, text: string): boolean {
+  let pi = 0;
+  let ti = 0;
+  let starPi = -1;
+  let starTi = -1;
 
-  let out = "";
-  let i = 0;
-  while (i < glob.length) {
-    const ch = glob[i];
-    if (ch === "*") {
-      if (glob[i + 1] === "*") {
-        const atSegStart = i === 0 || glob[i - 1] === "/";
-        if (atSegStart && glob[i + 2] === "/") {
-          out += "(?:.*/)?";
-          i += 3;
-        } else {
-          out += ".*";
-          i += 2;
-        }
-      } else {
-        out += "[^/]*";
-        i += 1;
-      }
-    } else if (ch === "?") {
-      out += "[^/]";
-      i += 1;
+  while (ti < text.length) {
+    if (pi < pattern.length && (pattern[pi] === "?" || pattern[pi] === text[ti])) {
+      pi++;
+      ti++;
+    } else if (pi < pattern.length && pattern[pi] === "*") {
+      starPi = pi;
+      starTi = ti;
+      pi++;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      starTi++;
+      ti = starTi;
     } else {
-      out += escapeRegexChar(ch);
-      i += 1;
+      return false;
     }
   }
-  return out;
+  while (pi < pattern.length && pattern[pi] === "*") {
+    pi++;
+  }
+  return pi === pattern.length;
 }
+
+/**
+ * Deterministic O(P * S) path-segment matcher supporting `**` segments and prefix directory matching.
+ * Immune to catastrophic regex backtracking (ReDoS) for any user-supplied glob.
+ */
+function matchSegments(patternSegs: string[], pathSegs: string[], anchored: boolean): boolean {
+  const m = patternSegs.length;
+  const n = pathSegs.length;
+  if (m === 0 || n === 0) return false;
+
+  const matchFrom = (startIdx: number): boolean => {
+    // dp[j] = whether patternSegs[0..i-1] can match pathSegs[startIdx..startIdx+j-1]
+    const subLen = n - startIdx;
+    let prev = new Uint8Array(subLen + 1);
+    prev[0] = 1;
+
+    for (let i = 0; i < m; i++) {
+      const pSeg = patternSegs[i];
+      const next = new Uint8Array(subLen + 1);
+      if (pSeg === "**") {
+        let seen = 0;
+        for (let j = 0; j <= subLen; j++) {
+          if (prev[j]) seen = 1;
+          next[j] = seen;
+        }
+      } else {
+        for (let j = 0; j < subLen; j++) {
+          if (prev[j] && matchSegmentWildcard(pSeg, pathSegs[startIdx + j])) {
+            next[j + 1] = 1;
+          }
+        }
+      }
+      prev = next;
+    }
+
+    // Match either the entire path OR any ancestor prefix (matching a dir excludes its contents).
+    for (let j = 1; j <= subLen; j++) {
+      if (prev[j]) return true;
+    }
+    return false;
+  };
+
+  if (anchored) {
+    return matchFrom(0);
+  }
+  for (let start = 0; start < n; start++) {
+    if (matchFrom(start)) return true;
+  }
+  return false;
+}
+
+// Matches data.json, resume.json, and sync-conflict / temp copies (e.g. "data (Conflicted Copy).json", "data.json.bak").
+const SENSITIVE_PLUGIN_FILE_RE = /^(?:data|resume)(?:$|[.\s_-])/i;
 
 export interface IgnoreOptions {
   configDir: string;
@@ -59,51 +109,54 @@ export interface IgnoreOptions {
   pluginId?: string;
   pluginDir?: string;
   caseInsensitiveFs?: boolean;
+  isWindows?: boolean;
 }
 
 export class IgnoreMatcher {
-  private readonly mandatoryExactPathsLower: Set<string>;
+  private readonly protectedPluginDirsLower: Set<string>;
   private readonly configDir: string;
   private readonly configDirLower: string;
   private readonly includeConfigDir: boolean;
-  private readonly caseInsensitiveConfig: boolean;
+  private readonly caseInsensitive: boolean;
+  private readonly isWindows: boolean;
   private readonly rules: CompiledRule[];
 
   constructor(options: IgnoreOptions) {
-    const normalizedConfig = normalizePosixRelPath(options.configDir);
-    const pluginId = options.pluginId || DEFAULT_PLUGIN_ID;
+    this.isWindows = options.isWindows ?? process.platform === "win32";
+    this.caseInsensitive =
+      options.caseInsensitiveFs ?? (process.platform === "win32" || process.platform === "darwin");
+
+    const normalizedConfig = normalizePosixRelPath(options.configDir, this.isWindows);
+    const pluginId = (options.pluginId || DEFAULT_PLUGIN_ID).normalize("NFC");
 
     this.configDir = normalizedConfig;
     this.configDirLower = normalizedConfig.toLowerCase();
     this.includeConfigDir = options.includeConfigDir;
-    this.caseInsensitiveConfig =
-      options.caseInsensitiveFs ?? (process.platform === "win32" || process.platform === "darwin");
 
-    // Always exclude this plugin's own configuration/state files (contains plaintext password),
-    // matched case-insensitively and covering both standard pluginId path and custom manifest.dir.
-    const mandatory = new Set<string>();
+    // Protect BOTH standard <configDir>/plugins/<pluginId> and custom manifest.dir
+    // against leaking data.json, resume.json, or any sync-conflict/backup copy of them.
+    this.protectedPluginDirsLower = new Set<string>();
     if (normalizedConfig) {
-      mandatory.add(`${normalizedConfig}/plugins/${pluginId}/data.json`.toLowerCase());
-      mandatory.add(`${normalizedConfig}/plugins/${pluginId}/resume.json`.toLowerCase());
+      this.protectedPluginDirsLower.add(`${normalizedConfig}/plugins/${pluginId}`.toLowerCase());
     }
     if (options.pluginDir) {
-      const normPluginDir = normalizePosixRelPath(options.pluginDir);
+      const normPluginDir = normalizePosixRelPath(options.pluginDir, this.isWindows);
       if (normPluginDir) {
-        mandatory.add(`${normPluginDir}/data.json`.toLowerCase());
-        mandatory.add(`${normPluginDir}/resume.json`.toLowerCase());
+        this.protectedPluginDirsLower.add(normPluginDir.toLowerCase());
       }
     }
-    this.mandatoryExactPathsLower = mandatory;
 
     this.rules = [];
     const lines = options.patternsText.split(/\r?\n/);
     for (const rawLine of lines) {
+      if (this.rules.length >= MAX_IGNORE_RULES) break;
       const trimmed = rawLine.trim();
-      if (!trimmed || trimmed.startsWith("#")) {
+      if (!trimmed || trimmed.startsWith("#") || trimmed.length > MAX_PATTERN_LENGTH) {
         continue;
       }
 
-      let pattern = trimmed.replace(/\\/g, "/").replace(/\/+/g, "/");
+      // Normalize pattern separators consistently
+      let pattern = trimmed.replace(/\\/g, "/").normalize("NFC").replace(/\/+/g, "/");
       const dirOnly = pattern.endsWith("/");
       pattern = pattern.replace(/\/+$/, "");
 
@@ -121,29 +174,56 @@ export class IgnoreMatcher {
       }
 
       const anchored = anchoredByPrefix || pattern.includes("/");
-      const body = globToRegexSource(pattern);
-      const regex = anchored
-        ? new RegExp(`^${body}(?:/.*)?$`)
-        : new RegExp(`(?:^|/)${body}(?:/.*)?$`);
-      this.rules.push({ dirOnly, regex });
+      const normalizedPattern = this.caseInsensitive ? pattern.toLowerCase() : pattern;
+      const rawSegs = normalizedPattern.split("/").filter((s) => s.length > 0 && s !== ".");
+      // Collapse adjacent "**" segments and collapse "***" within non-"**" segments.
+      const segments: string[] = [];
+      for (const seg of rawSegs) {
+        if (seg === "**") {
+          if (segments[segments.length - 1] !== "**") {
+            segments.push("**");
+          }
+        } else {
+          // Inside a single segment, "**" behaves like "*" (cannot cross "/").
+          segments.push(seg.replace(/\*{2,}/g, "*"));
+        }
+      }
+      if (segments.length > 0) {
+        this.rules.push({ dirOnly, anchored, segments });
+      }
     }
+  }
+
+  private isProtectedSecretFile(cleanNfcPath: string): boolean {
+    const lower = cleanNfcPath.toLowerCase();
+    for (const dir of this.protectedPluginDirsLower) {
+      const prefix = `${dir}/`;
+      if (lower.startsWith(prefix)) {
+        const rest = lower.slice(prefix.length);
+        const base = rest.includes("/") ? rest.slice(rest.lastIndexOf("/") + 1) : rest;
+        if (SENSITIVE_PLUGIN_FILE_RE.test(base)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /**
    * Returns true if the relative POSIX path (e.g. "notes/a.md") should be ignored.
    */
   isIgnored(relPosixPath: string, isDir: boolean): boolean {
-    const clean = normalizePosixRelPath(relPosixPath);
+    const clean = normalizePosixRelPath(relPosixPath, this.isWindows);
     if (!clean) {
       return false;
     }
 
-    if (this.mandatoryExactPathsLower.has(clean.toLowerCase())) {
+    if (!isDir && this.isProtectedSecretFile(clean)) {
       return true;
     }
 
     if (!this.includeConfigDir && this.configDir) {
-      if (this.caseInsensitiveConfig) {
+      if (this.caseInsensitive) {
         const lower = clean.toLowerCase();
         if (lower === this.configDirLower || lower.startsWith(`${this.configDirLower}/`)) {
           return true;
@@ -153,17 +233,18 @@ export class IgnoreMatcher {
       }
     }
 
+    const matchTarget = this.caseInsensitive ? clean.toLowerCase() : clean;
+    const allSegs = matchTarget.split("/");
+    const parentSegs = allSegs.length > 1 ? allSegs.slice(0, -1) : [];
+
     for (const rule of this.rules) {
       if (rule.dirOnly) {
         if (isDir) {
-          if (rule.regex.test(clean)) return true;
-        } else {
-          const lastSlash = clean.lastIndexOf("/");
-          if (lastSlash > 0 && rule.regex.test(clean.slice(0, lastSlash))) {
-            return true;
-          }
+          if (matchSegments(rule.segments, allSegs, rule.anchored)) return true;
+        } else if (parentSegs.length > 0) {
+          if (matchSegments(rule.segments, parentSegs, rule.anchored)) return true;
         }
-      } else if (rule.regex.test(clean)) {
+      } else if (matchSegments(rule.segments, allSegs, rule.anchored)) {
         return true;
       }
     }

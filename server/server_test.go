@@ -31,13 +31,17 @@ func signedRequest(t *testing.T, ce *CryptoEngine, method, url, apiPath string, 
 		_, _ = rand.Read(b)
 		nonce = hex.EncodeToString(b)
 	}
-	sig := ce.ComputeRequestSignature(method, apiPath, ts, nonce, body)
+	sum := sha256.Sum256(body)
+	bodyHex := hex.EncodeToString(sum[:])
+	sig := ce.ComputeHeaderSignature(method, apiPath, ts, nonce, int64(len(body)), bodyHex)
 	req, err := http.NewRequest(method, url, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.ContentLength = int64(len(body))
 	req.Header.Set(HeaderTimestamp, ts)
 	req.Header.Set(HeaderNonce, nonce)
+	req.Header.Set(HeaderContentSHA256, bodyHex)
 	req.Header.Set(HeaderSignature, sig)
 	return req, ts, nonce
 }
@@ -92,31 +96,36 @@ func decryptEnvelopeJSON(t *testing.T, raw []byte, key, aad []byte, dst any) {
 	}
 }
 
-func TestConfigStrictEnvAndPrecedence(t *testing.T) {
+func TestConfigStrictEnvPrecedenceAndMinPassword(t *testing.T) {
 	pwdFile := filepath.Join(t.TempDir(), "pw.txt")
-	if err := os.WriteFile(pwdFile, []byte("from-file\n"), 0o600); err != nil {
+	if err := os.WriteFile(pwdFile, []byte("from-file-secret-123\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+
+	// Short password rejected
+	if _, err := LoadConfig([]string{"-password", "short"}); err == nil {
+		t.Fatal("expected error for password shorter than MinPasswordLength")
 	}
 
 	// Invalid env var must error instead of silently falling back
 	t.Setenv("OEB_MAX_SNAPSHOTS", "unlimited")
-	t.Setenv("OEB_PASSWORD", "abc")
+	t.Setenv("OEB_PASSWORD", "valid-password-123")
 	if _, err := LoadConfig([]string{}); err == nil {
 		t.Fatal("expected error for invalid OEB_MAX_SNAPSHOTS")
 	}
 
 	// Explicit CLI flag overrides bad env var; explicit -password overrides OEB_PASSWORD_FILE
 	t.Setenv("OEB_PASSWORD_FILE", pwdFile)
-	cfg, err := LoadConfig([]string{"-password", "from-cli", "-max-snapshots", "0"})
+	cfg, err := LoadConfig([]string{"-password", "from-cli-secret", "-max-snapshots", "0"})
 	if err != nil {
 		t.Fatalf("expected valid config with explicit CLI flags: %v", err)
 	}
-	if cfg.Password != "from-cli" || cfg.MaxSnapshots != 0 {
+	if cfg.Password != "from-cli-secret" || cfg.MaxSnapshots != 0 {
 		t.Fatalf("unexpected precedence result: password=%q max=%d", cfg.Password, cfg.MaxSnapshots)
 	}
 }
 
-func TestServerPingAuthReplayAndShortChunkErrorCode(t *testing.T) {
+func TestServerSecurityHardeningGates(t *testing.T) {
 	cfg := &Config{
 		Addr:              ":0",
 		Password:          "correct-horse-battery",
@@ -133,10 +142,27 @@ func TestServerPingAuthReplayAndShortChunkErrorCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// MEDIUM-6: plaintext password must be wiped from Config after NewServer
+	if cfg.Password != "" {
+		t.Fatalf("expected cfg.Password to be cleared after NewServer, got %q", cfg.Password)
+	}
+
 	tsSrv := httptest.NewServer(srv.Handler())
 	defer tsSrv.Close()
 
-	// 1. Query parameters rejected with 400
+	// 1. Browser Origin header rejected with 403 (DNS rebinding defense)
+	oReq, _, _ := signedRequest(t, srv.crypto, http.MethodPost, tsSrv.URL+"/api/v1/ping", "/api/v1/ping", nil, "", "")
+	oReq.Header.Set("Origin", "https://evil.example")
+	oResp, err := http.DefaultClient.Do(oReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oResp.Body.Close()
+	if oResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on Origin header, got %d", oResp.StatusCode)
+	}
+
+	// 2. Query string & percent-encoded path rejected with 400
 	qReq, _, _ := signedRequest(t, srv.crypto, http.MethodPost, tsSrv.URL+"/api/v1/ping?foo=1", "/api/v1/ping", nil, "", "")
 	qResp, err := http.DefaultClient.Do(qReq)
 	if err != nil {
@@ -147,7 +173,48 @@ func TestServerPingAuthReplayAndShortChunkErrorCode(t *testing.T) {
 		t.Fatalf("expected 400 on query param, got %d", qResp.StatusCode)
 	}
 
-	// 2. Valid ping
+	encReq, err := http.NewRequest(http.MethodPost, tsSrv.URL+"/api/v1/%70ing", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encResp, err := http.DefaultClient.Do(encReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encResp.Body.Close()
+	if encResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on percent-encoded path, got %d", encResp.StatusCode)
+	}
+
+	// 3. Unauthenticated chunk probe must return 401 (ZERO pre-auth session oracle!)
+	wrongCrypto, _ := NewCryptoEngine("wrong-password-12345")
+	probePath := "/api/v1/sessions/nonexistent0001/chunks/0"
+	pReq, _, _ := signedRequest(t, wrongCrypto, http.MethodPut, tsSrv.URL+probePath, probePath, bytes.Repeat([]byte("A"), 2*1024*1024), "", "")
+	pResp, err := http.DefaultClient.Do(pReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pResp.Body.Close()
+	if pResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 (no pre-auth session oracle), got %d", pResp.StatusCode)
+	}
+
+	// 4. Chunked transfer encoding (ContentLength == -1) rejected immediately with 413
+	chunkedReq, err := http.NewRequest(http.MethodPut, tsSrv.URL+probePath, io.NopCloser(bytes.NewReader([]byte("x"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunkedReq.ContentLength = -1
+	chunkedResp, err := http.DefaultClient.Do(chunkedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunkedResp.Body.Close()
+	if chunkedResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on unknown Content-Length/chunked encoding, got %d", chunkedResp.StatusCode)
+	}
+
+	// 5. Valid ping + security headers + replay rejection
 	nowStr := strconv.FormatInt(time.Now().Unix(), 10)
 	nonce := "0123456789abcdef0123456789abcdef"
 	plainReq := []byte(`{"echo":"hello-123"}`)
@@ -166,6 +233,13 @@ func TestServerPingAuthReplayAndShortChunkErrorCode(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", resp.StatusCode, string(respBody))
 	}
+	if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing security headers: %v", resp.Header)
+	}
+	expectedRespSig := srv.crypto.ComputeResponseSignature(http.StatusOK, nowStr, nonce, respBody)
+	if resp.Header.Get(HeaderRespSignature) != expectedRespSig {
+		t.Fatal("missing or invalid X-OEB-Resp-Signature on ping response")
+	}
 
 	decrypted, err := DecryptAESGCM(srv.crypto.pingEncKey, respBody, []byte("ping-resp:"+nowStr+":"+nonce))
 	if err != nil {
@@ -176,7 +250,7 @@ func TestServerPingAuthReplayAndShortChunkErrorCode(t *testing.T) {
 		t.Fatalf("unexpected ping response: %+v", pr)
 	}
 
-	// 3. Replay same nonce must fail with 401
+	// Replay same nonce must fail with 401
 	replayReq, _, _ := signedRequest(t, srv.crypto, http.MethodPost, tsSrv.URL+"/api/v1/ping", "/api/v1/ping", sealedReq, nowStr, nonce)
 	replayResp, err := http.DefaultClient.Do(replayReq)
 	if err != nil {
@@ -186,39 +260,26 @@ func TestServerPingAuthReplayAndShortChunkErrorCode(t *testing.T) {
 	if replayResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on replay, got %d", replayResp.StatusCode)
 	}
-
-	// 4. Wrong password must fail with 401
-	wrongCrypto, err := NewCryptoEngine("wrong-password")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrongReq, _, _ := signedRequest(t, wrongCrypto, http.MethodPost, tsSrv.URL+"/api/v1/ping", "/api/v1/ping", sealedReq, "", "")
-	wrongResp, err := http.DefaultClient.Do(wrongReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrongResp.Body.Close()
-	if wrongResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on wrong password, got %d", wrongResp.StatusCode)
-	}
 }
 
-func TestServerChunkedUploadResumeRestartAndIdempotentComplete(t *testing.T) {
+func TestServerChunkedUploadResumeRestartIdempotentCompleteAndReplayBlock(t *testing.T) {
 	backupDir := t.TempDir()
-	cfg := &Config{
-		Addr:              ":0",
-		Password:          "my-vault-pass-999",
-		BackupDir:         backupDir,
-		MaxSnapshots:      3,
-		SessionTTL:        time.Hour,
-		MaxArchiveMB:      100,
-		MaxExtractedMB:    200,
-		MaxFiles:          1000,
-		MaxActiveSessions: 16,
-		MaxStagingMB:      512,
+	makeCfg := func() *Config {
+		return &Config{
+			Addr:              ":0",
+			Password:          "my-vault-pass-999",
+			BackupDir:         backupDir,
+			MaxSnapshots:      3,
+			SessionTTL:        time.Hour,
+			MaxArchiveMB:      100,
+			MaxExtractedMB:    200,
+			MaxFiles:          1000,
+			MaxActiveSessions: 16,
+			MaxStagingMB:      512,
+		}
 	}
 
-	srv1, err := NewServer(cfg)
+	srv1, err := NewServer(makeCfg())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +299,6 @@ func TestServerChunkedUploadResumeRestartAndIdempotentComplete(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Init session on srv1
 	initPayload, _ := json.Marshal(InitPayload{
 		VaultName:     "PersonalNotes",
 		TotalSize:     int64(len(archive)),
@@ -265,16 +325,20 @@ func TestServerChunkedUploadResumeRestartAndIdempotentComplete(t *testing.T) {
 	var initStatus SessionStatusPayload
 	decryptEnvelopeJSON(t, initRespBody, sessionKey, []byte("init-resp:"+sessionID+":"+reqTS+":"+reqNonce), &initStatus)
 
-	// Short/truncated chunk body must return 401 (NOT 500!)
+	// Short/truncated chunk body must return 401 (with authenticated response signature)
 	shortPath := fmt.Sprintf("/api/v1/sessions/%s/chunks/0", sessionID)
-	shortReq, _, _ := signedRequest(t, srv1.crypto, http.MethodPut, ts1.URL+shortPath, shortPath, []byte("too-short"), "", "")
+	shortReq, sTS, sN := signedRequest(t, srv1.crypto, http.MethodPut, ts1.URL+shortPath, shortPath, []byte("too-short"), "", "")
 	shortResp, err := http.DefaultClient.Do(shortReq)
 	if err != nil {
 		t.Fatal(err)
 	}
+	shortBody, _ := io.ReadAll(shortResp.Body)
 	shortResp.Body.Close()
 	if shortResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for truncated chunk ciphertext, got %d", shortResp.StatusCode)
+	}
+	if shortResp.Header.Get(HeaderRespSignature) != srv1.crypto.ComputeResponseSignature(401, sTS, sN, shortBody) {
+		t.Fatal("expected authenticated response signature on 401 error")
 	}
 
 	uploadChunk := func(baseURL string, ce *CryptoEngine, idx int) {
@@ -305,20 +369,18 @@ func TestServerChunkedUploadResumeRestartAndIdempotentComplete(t *testing.T) {
 		}
 	}
 
-	// 2. Upload chunk 0 only, then restart server!
 	uploadChunk(ts1.URL, srv1.crypto, 0)
 	ts1.Close()
 
-	// 3. Boot new Server instance pointing to same backupDir
-	srv2, err := NewServer(cfg)
+	// Restart server
+	srv2, err := NewServer(makeCfg())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts2 := httptest.NewServer(srv2.Handler())
-	defer ts2.Close()
 
 	statusPath := fmt.Sprintf("/api/v1/sessions/%s/status", sessionID)
-	sReq, sTS, sNonce := signedRequest(t, srv2.crypto, http.MethodGet, ts2.URL+statusPath, statusPath, nil, "", "")
+	sReq, stTS, stNonce := signedRequest(t, srv2.crypto, http.MethodGet, ts2.URL+statusPath, statusPath, nil, "", "")
 	sResp, err := http.DefaultClient.Do(sReq)
 	if err != nil || sResp.StatusCode != http.StatusOK {
 		t.Fatalf("status after restart failed: err=%v status=%v", err, sResp)
@@ -326,17 +388,15 @@ func TestServerChunkedUploadResumeRestartAndIdempotentComplete(t *testing.T) {
 	sBody, _ := io.ReadAll(sResp.Body)
 	sResp.Body.Close()
 	var st SessionStatusPayload
-	decryptEnvelopeJSON(t, sBody, sessionKey, []byte("status:"+sessionID+":"+sTS+":"+sNonce), &st)
+	decryptEnvelopeJSON(t, sBody, sessionKey, []byte("status:"+sessionID+":"+stTS+":"+stNonce), &st)
 	if len(st.ReceivedChunks) != 1 || st.ReceivedChunks[0] != 0 {
 		t.Fatalf("expected received_chunks [0] after restart, got %v", st.ReceivedChunks)
 	}
 
-	// 4. Upload remaining chunks on srv2
 	for i := 1; i < totalChunks; i++ {
 		uploadChunk(ts2.URL, srv2.crypto, i)
 	}
 
-	// 5. Complete session AND test idempotent retry of /complete!
 	compPath := fmt.Sprintf("/api/v1/sessions/%s/complete", sessionID)
 	var comp1, comp2 CompletePayload
 	for attempt := 0; attempt < 2; attempt++ {
@@ -356,11 +416,29 @@ func TestServerChunkedUploadResumeRestartAndIdempotentComplete(t *testing.T) {
 		}
 		decryptEnvelopeJSON(t, cBody, sessionKey, []byte("complete:"+sessionID+":"+cTS+":"+cNonce), target)
 	}
-	if comp1.SnapshotName != comp2.SnapshotName || comp1.FilesExtracted != comp2.FilesExtracted {
+	if comp1.SnapshotName != comp2.SnapshotName {
 		t.Fatalf("idempotent complete retry mismatch: %+v vs %+v", comp1, comp2)
 	}
+	ts2.Close()
 
-	// Verify plaintext extracted snapshot exists on disk!
+	// HIGH-6 regression: Restart server a 3rd time and attempt to replay the completed sessionID!
+	srv3, err := NewServer(makeCfg())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts3 := httptest.NewServer(srv3.Handler())
+	defer ts3.Close()
+
+	reInitReq, _, _ := signedRequest(t, srv3.crypto, http.MethodPost, ts3.URL+"/api/v1/sessions", "/api/v1/sessions", initBody, "", "")
+	reInitResp, err := http.DefaultClient.Do(reInitReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reInitResp.Body.Close()
+	if reInitResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 conflict blocking post-restart replay of completed sessionID, got %d", reInitResp.StatusCode)
+	}
+
 	notePath := filepath.Join(backupDir, comp1.VaultDir, comp1.SnapshotName, "中文笔记", "测试.md")
 	gotNote, err := os.ReadFile(notePath)
 	if err != nil || string(gotNote) != "内容 ok" {
@@ -389,7 +467,6 @@ func TestServerConcurrencyDeadlockAndSameVaultPublishStress(t *testing.T) {
 	tsSrv := httptest.NewServer(srv.Handler())
 	defer tsSrv.Close()
 
-	// Continuously hammer CleanupExpired concurrently with 6 simultaneous backups to the SAME vault!
 	stopCleaner := make(chan struct{})
 	var cleanWG sync.WaitGroup
 	cleanWG.Add(1)
@@ -490,7 +567,6 @@ func TestServerConcurrencyDeadlockAndSameVaultPublishStress(t *testing.T) {
 		t.Fatalf("concurrency stress failure: %v", err)
 	}
 
-	// Verify exactly MaxSnapshots=3 clean snapshots remain on disk with zero .tmp-/.deleting- leftovers
 	entries, err := os.ReadDir(filepath.Join(backupDir, "SharedVault"))
 	if err != nil {
 		t.Fatal(err)

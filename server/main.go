@@ -14,6 +14,18 @@ import (
 	"time"
 )
 
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func main() {
 	cfg, err := LoadConfig(os.Args[1:])
 	if err != nil {
@@ -32,6 +44,10 @@ func main() {
 		log.Fatalf("init server error: %v", err)
 	}
 
+	if cfg.TLSCert == "" && !isLoopbackListenAddr(cfg.Addr) {
+		log.Printf("[security] notice: listening over plain HTTP on non-loopback address %s; payloads are AES-256-GCM encrypted, and TLS/reverse-proxy HTTPS is recommended for public networks", cfg.Addr)
+	}
+
 	baseCtx, cancelBaseCtx := context.WithCancel(context.Background())
 	defer cancelBaseCtx()
 
@@ -39,15 +55,13 @@ func main() {
 		Addr:              cfg.Addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
-		// ReadTimeout & WriteTimeout are managed per-request via http.NewResponseController
-		// so slow rate-limited chunk uploads and large archive extractions never hit static cutoffs.
-		IdleTimeout: 2 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 * 1024, // 64 KiB header cap
 		BaseContext: func(_ net.Listener) context.Context {
 			return baseCtx
 		},
 	}
 
-	// Background cleanup for expired upload sessions and nonce replay cache
 	cleanupInterval := 10 * time.Minute
 	if cfg.SessionTTL < cleanupInterval {
 		cleanupInterval = cfg.SessionTTL
@@ -94,7 +108,6 @@ func main() {
 	case sig := <-sigCh:
 		log.Printf("received signal %s, shutting down gracefully...", sig)
 		close(stopCleanup)
-		// Allow in-flight extractions/uploads up to 60s to complete gracefully before cancelling BaseContext.
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		if err := httpServer.Shutdown(ctx); err != nil {
