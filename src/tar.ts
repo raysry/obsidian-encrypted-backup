@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { clearTimeout as nodeClearTimeout, setTimeout as nodeSetTimeout } from "node:timers";
 import * as zlib from "node:zlib";
 import { IgnoreMatcher } from "./ignore.ts";
 import { AbortError } from "./ratelimiter.ts";
@@ -344,10 +345,10 @@ function waitForStreamClose(stream: fs.WriteStream): Promise<void> {
   }
   return new Promise<void>((resolve) => {
     const done = () => {
-      globalThis.clearTimeout(timer);
+      nodeClearTimeout(timer);
       resolve();
     };
-    const timer = globalThis.setTimeout(done, 2000);
+    const timer = nodeSetTimeout(done, 2000);
     stream.once("close", done);
   });
 }

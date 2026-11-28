@@ -1,6 +1,6 @@
 {
   "name": "encrypted-backup",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Back up your vault with end-to-end encryption, rate limiting, and resumable uploads to a self-hosted Go server.",
   "main": "main.js",
   "scripts": {

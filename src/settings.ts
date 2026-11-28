@@ -1,13 +1,20 @@
-import { App, FileSystemAdapter, Notice, PluginSettingTab, Setting } from "obsidian";
+import {
+  App,
+  FileSystemAdapter,
+  Notice,
+  PluginSettingTab,
+  Setting,
+  type SettingDefinitionItem,
+} from "obsidian";
 import {
   discardResumableBackup,
   getDefaultStagingDir,
   isValidResumeStateSchema,
   testServerConnection,
 } from "./backupManager.ts";
-import { isLoopbackUrl } from "./client.ts";
+import { isLoopbackUrl, normalizeServerBaseUrl } from "./client.ts";
 import { formatBytes } from "./progressModal.ts";
-import { getDefaultIgnorePatterns } from "./types.ts";
+import { getDefaultIgnorePatterns, type BackupSettings } from "./types.ts";
 import type EncryptedBackupPlugin from "./main.ts";
 
 const POSITIVE_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
@@ -38,7 +45,8 @@ export class BackupSettingTab extends PluginSettingTab {
 
   private getStagingDir(): string {
     const adapter = this.app.vault.adapter;
-    const basePath = adapter instanceof FileSystemAdapter ? adapter.getBasePath() : this.app.vault.getName();
+    const basePath =
+      adapter instanceof FileSystemAdapter ? adapter.getBasePath() : this.app.vault.getName();
     return getDefaultStagingDir(basePath, this.plugin.manifest.id);
   }
 
@@ -59,62 +67,240 @@ export class BackupSettingTab extends PluginSettingTab {
     void this.plugin.savePluginData();
   }
 
-  display(): void {
-    this.isMounted = true;
-    const { containerEl } = this;
-    containerEl.empty();
+  // Declarative Settings API (Obsidian 1.13.0+) — integrates with Obsidian global settings search.
+  getControlValue(key: string): unknown {
+    return this.plugin.settings[key as keyof BackupSettings];
+  }
 
+  setControlValue(key: string, value: unknown): void | Promise<void> {
+    switch (key) {
+      case "serverUrl":
+        if (typeof value === "string") {
+          this.plugin.settings.serverUrl = value.trim();
+        }
+        break;
+      case "vaultBackupName":
+        if (typeof value === "string") {
+          this.plugin.settings.vaultBackupName = value.trim();
+        }
+        break;
+      case "rateLimitKBps":
+        if (typeof value === "number" && Number.isFinite(value) && (value === 0 || value >= 1)) {
+          this.plugin.settings.rateLimitKBps = value;
+        }
+        break;
+      case "chunkSizeKB":
+        if (
+          typeof value === "number" &&
+          Number.isSafeInteger(value) &&
+          value >= 16 &&
+          value <= 1024
+        ) {
+          this.plugin.settings.chunkSizeKB = value;
+        }
+        break;
+      case "includeConfigDir":
+        if (typeof value === "boolean") {
+          this.plugin.settings.includeConfigDir = value;
+        }
+        break;
+      case "ignorePatterns":
+        if (typeof value === "string") {
+          this.plugin.settings.ignorePatterns = value;
+        }
+        break;
+      case "allowInsecureTLS":
+        if (typeof value === "boolean") {
+          this.plugin.settings.allowInsecureTLS = value;
+        }
+        break;
+      default:
+        return;
+    }
+    return this.plugin.savePluginData();
+  }
+
+  getSettingDefinitions(): SettingDefinitionItem[] {
     const configDir = this.app.vault.configDir;
     const pluginId = this.plugin.manifest.id;
 
-    // Server URL + non-loopback HTTP security notice
-    const urlSetting = new Setting(containerEl)
-      .setName("Server URL")
-      .setDesc(
-        "HTTP or HTTPS address of your self-hosted Go backup server (reverse-proxy subpaths such as https://nas.local/backup are supported)."
-      );
-    const httpWarnEl = urlSetting.descEl.createDiv({ cls: "oeb-input-error oeb-hidden" });
-    const updateHttpWarning = (url: string) => {
-      const trimmed = url.trim();
-      const nonLoopbackHttp = trimmed.toLowerCase().startsWith("http://") && !isLoopbackUrl(trimmed);
-      httpWarnEl.toggleClass("oeb-hidden", !nonLoopbackHttp);
-      if (nonLoopbackHttp) {
-        httpWarnEl.setText(
-          "Plain HTTP over non-loopback networks relies on payload encryption; use HTTPS (e.g. Caddy/Nginx) and a strong >= 16-character password for untrusted networks."
-        );
-      }
-    };
-    updateHttpWarning(this.plugin.settings.serverUrl);
+    return [
+      {
+        type: "group",
+        heading: "Server and encryption",
+        items: [
+          {
+            name: "Server URL",
+            desc: "HTTP or HTTPS address of your self-hosted Go backup server (reverse-proxy subpaths such as https://nas.local/backup are supported).",
+            aliases: ["host", "endpoint", "address"],
+            control: {
+              type: "text",
+              key: "serverUrl",
+              defaultValue: "http://127.0.0.1:8765",
+              placeholder: "http://192.168.1.100:8765",
+              validate: (val: string) => {
+                const trimmed = val.trim();
+                if (!trimmed) return "Server URL is required.";
+                try {
+                  normalizeServerBaseUrl(trimmed);
+                } catch (err) {
+                  return err instanceof Error ? err.message : "Invalid server URL.";
+                }
+              },
+            },
+          },
+          {
+            name: "Encryption password",
+            desc: `Shared password configured on your Go server (minimum 8 characters; 16+ recommended). This plugin's own ${configDir}/plugins/${pluginId}/data.json is always excluded from backups.`,
+            aliases: ["secret", "key", "passphrase"],
+            render: (setting) => {
+              this.renderPasswordControl(setting);
+            },
+          },
+          {
+            name: "Connection and password test",
+            desc: "Verify server reachability and mutual password authentication.",
+            aliases: ["ping", "verify", "handshake"],
+            render: (setting) => {
+              return this.renderConnectionTestControl(setting);
+            },
+          },
+          {
+            name: "Skip TLS certificate verification",
+            desc: "Enable only if your self-hosted server uses a self-signed HTTPS certificate. Keep disabled for standard CA certificates.",
+            aliases: ["ssl", "https", "self-signed"],
+            control: {
+              type: "toggle",
+              key: "allowInsecureTLS",
+              defaultValue: false,
+            },
+          },
+        ],
+      },
+      {
+        type: "group",
+        heading: "Transfer and backup scope",
+        items: [
+          {
+            name: "Upload rate limit (KB/s)",
+            desc: "Default 50 KB/s (kilobytes per second). Enter 0 for unlimited, or at least 1 KB/s.",
+            aliases: ["bandwidth", "throttle", "speed"],
+            control: {
+              type: "number",
+              key: "rateLimitKBps",
+              defaultValue: 50,
+              placeholder: "50",
+              min: 0,
+              step: "any",
+              validate: (val: number) => {
+                if (!Number.isFinite(val) || val < 0 || (val > 0 && val < 1)) {
+                  return "Enter 0 (unlimited) or a number >= 1.";
+                }
+              },
+            },
+          },
+          {
+            name: "Chunk size (KB)",
+            desc: "Size of each encrypted upload chunk (16 to 1024 KB, default 64 KB).",
+            aliases: ["part size", "segment"],
+            control: {
+              type: "number",
+              key: "chunkSizeKB",
+              defaultValue: 64,
+              placeholder: "64",
+              min: 16,
+              max: 1024,
+              step: 1,
+              validate: (val: number) => {
+                if (!Number.isSafeInteger(val) || val < 16 || val > 1024) {
+                  return "Chunk size must be an integer between 16 and 1024 KB.";
+                }
+              },
+            },
+          },
+          {
+            name: "Remote vault folder name",
+            desc: `Optional folder name on the server. Leave blank to use "${this.app.vault.getName()}".`,
+            aliases: ["vault name", "folder"],
+            control: {
+              type: "text",
+              key: "vaultBackupName",
+              defaultValue: "",
+              placeholder: this.app.vault.getName(),
+            },
+          },
+          {
+            name: `Include configuration folder (${configDir})`,
+            desc: "Back up themes, snippets, plugins, and workspace settings. This plugin's own data.json is always excluded.",
+            aliases: ["config", "plugins", "themes"],
+            control: {
+              type: "toggle",
+              key: "includeConfigDir",
+              defaultValue: true,
+            },
+          },
+          {
+            name: "Ignore patterns",
+            desc: "One rule per line (# for comments, trailing / for directories, * and ** wildcards).",
+            aliases: ["exclude", "gitignore", "filter"],
+            control: {
+              type: "textarea",
+              key: "ignorePatterns",
+              defaultValue: getDefaultIgnorePatterns(configDir),
+              rows: 7,
+            },
+          },
+          {
+            name: "Reset ignore patterns",
+            desc: "Restore the default list of ignored temporary and workspace files.",
+            render: (setting) => {
+              setting.addButton((btn) =>
+                btn.setButtonText("Reset defaults").onClick(() => {
+                  this.plugin.settings.ignorePatterns = getDefaultIgnorePatterns(configDir);
+                  void this.plugin.savePluginData().then(() => {
+                    this.update();
+                  });
+                })
+              );
+            },
+          },
+        ],
+      },
+      {
+        type: "group",
+        heading: "Pending resumable backup",
+        visible: () => {
+          const r = this.plugin.getResumeState();
+          return Boolean(r && isValidResumeStateSchema(r));
+        },
+        items: [
+          {
+            name: "Checkpoint status",
+            searchable: false,
+            render: (setting) => {
+              this.renderCheckpointRow(setting, () => this.update());
+            },
+          },
+        ],
+      },
+    ];
+  }
 
-    urlSetting.addText((text) =>
-      text
-        .setPlaceholder("http://127.0.0.1:8765")
-        .setValue(this.plugin.settings.serverUrl)
-        .onChange((value) => {
-          this.plugin.settings.serverUrl = value.trim();
-          updateHttpWarning(this.plugin.settings.serverUrl);
-          this.scheduleSave();
-        })
-    );
-
-    // Encryption Password (with show/hide toggle + strength hint)
+  private renderPasswordControl(setting: Setting): void {
     let pwdInputEl: HTMLInputElement | null = null;
-    const pwdSetting = new Setting(containerEl)
-      .setName("Encryption password")
-      .setDesc(
-        `Shared password configured on your Go server (minimum 8 characters; 16+ recommended). This plugin's own ${configDir}/plugins/${pluginId}/data.json is always excluded from backups.`
-      );
-    const pwdWarnEl = pwdSetting.descEl.createDiv({ cls: "oeb-input-error oeb-hidden" });
+    const pwdWarnEl = setting.descEl.createDiv({ cls: "oeb-input-error oeb-hidden" });
     const updatePwdWarning = (pwd: string) => {
       const tooShort = pwd.length > 0 && pwd.length < 8;
       pwdWarnEl.toggleClass("oeb-hidden", !tooShort);
       if (tooShort) {
-        pwdWarnEl.setText("Password must be at least 8 characters long (16+ random characters recommended).");
+        pwdWarnEl.setText(
+          "Password must be at least 8 characters long (16+ random characters recommended)."
+        );
       }
     };
     updatePwdWarning(this.plugin.settings.password);
 
-    pwdSetting
+    setting
       .addText((text) => {
         pwdInputEl = text.inputEl;
         text.inputEl.type = "password";
@@ -141,14 +327,13 @@ export class BackupSettingTab extends PluginSettingTab {
             btn.setIcon(visible ? "eye-off" : "eye");
           });
       });
+  }
 
-    // Test Connection & Password Verification
-    const testSetting = new Setting(containerEl)
-      .setName("Connection and password test")
-      .setDesc("Verify server reachability and mutual password authentication.");
-    const testResultEl = testSetting.descEl.createDiv({ cls: "oeb-test-result" });
+  private renderConnectionTestControl(setting: Setting): () => void {
+    let active = true;
+    const testResultEl = setting.descEl.createDiv({ cls: "oeb-test-result" });
 
-    testSetting.addButton((btn) => {
+    setting.addButton((btn) => {
       btn.setButtonText("Test connection").onClick(() => {
         void (async () => {
           this.pingAbort?.abort("restarted");
@@ -161,7 +346,7 @@ export class BackupSettingTab extends PluginSettingTab {
           testResultEl.setText("Deriving keys and verifying handshake...");
           try {
             const res = await testServerConnection(this.plugin.settings, ac.signal);
-            if (!this.isMounted) return;
+            if (!active) return;
             const retentionText =
               res.maxSnapshots > 0
                 ? `retains up to ${res.maxSnapshots} snapshots`
@@ -171,7 +356,7 @@ export class BackupSettingTab extends PluginSettingTab {
             testResultEl.setText(msg);
             new Notice(msg, 5000);
           } catch (err) {
-            if (!this.isMounted || ac.signal.aborted) return;
+            if (!active || ac.signal.aborted) return;
             const msg = err instanceof Error ? err.message : String(err);
             testResultEl.addClass("oeb-fail");
             testResultEl.setText(`Verification failed: ${msg}`);
@@ -180,7 +365,7 @@ export class BackupSettingTab extends PluginSettingTab {
             if (this.pingAbort === ac) {
               this.pingAbort = null;
             }
-            if (this.isMounted) {
+            if (active) {
               btn.setDisabled(false);
               btn.setButtonText("Test connection");
             }
@@ -189,7 +374,121 @@ export class BackupSettingTab extends PluginSettingTab {
       });
     });
 
-    // Rate limit (KB/s)
+    return () => {
+      active = false;
+      this.pingAbort?.abort("row_unmounted");
+      this.pingAbort = null;
+    };
+  }
+
+  private renderCheckpointRow(setting: Setting, onRefresh: () => void): void {
+    const resume = this.plugin.getResumeState();
+    if (!resume || !isValidResumeStateSchema(resume)) return;
+
+    const running = this.plugin.isBackupRunning();
+    setting.setDesc(
+      `Session ${resume.sessionId.slice(0, 12)}... · ${formatBytes(resume.totalSize)} · ${resume.uploadedChunks}/${resume.totalChunks} chunks uploaded (${new Date(resume.createdAt).toLocaleString()}).`
+    );
+
+    if (running) {
+      setting.addButton((btn) =>
+        btn
+          .setButtonText("View progress")
+          .setCta()
+          .onClick(() => {
+            void this.plugin.triggerBackup();
+          })
+      );
+      return;
+    }
+
+    setting
+      .addButton((btn) =>
+        btn
+          .setButtonText("Resume upload")
+          .setCta()
+          .onClick(() => {
+            void this.plugin.triggerBackup();
+          })
+      )
+      .addButton((btn) => {
+        btn.buttonEl.addClass("mod-warning");
+        return btn.setButtonText("Discard checkpoint").onClick(() => {
+          if (this.isDiscarding || this.plugin.isBackupRunning()) return;
+          this.isDiscarding = true;
+          btn.setDisabled(true);
+          btn.setButtonText("Discarding...");
+          void (async () => {
+            try {
+              await discardResumableBackup(
+                this.plugin.settings,
+                this.plugin,
+                this.getStagingDir()
+              );
+              new Notice("Discarded unfinished backup checkpoint.");
+            } finally {
+              this.isDiscarding = false;
+              onRefresh();
+            }
+          })();
+        });
+      });
+  }
+
+  // Imperative fallback invoked ONLY on Obsidian < 1.13.0 (ignored on >= 1.13.0 where getSettingDefinitions() is used).
+  display(): void {
+    this.renderLegacy();
+  }
+
+  private renderLegacy(): void {
+    this.isMounted = true;
+    const { containerEl } = this;
+    containerEl.empty();
+
+    const configDir = this.app.vault.configDir;
+    const pluginId = this.plugin.manifest.id;
+
+    const urlSetting = new Setting(containerEl)
+      .setName("Server URL")
+      .setDesc(
+        "HTTP or HTTPS address of your self-hosted Go backup server (reverse-proxy subpaths such as https://nas.local/backup are supported)."
+      );
+    const httpWarnEl = urlSetting.descEl.createDiv({ cls: "oeb-input-error oeb-hidden" });
+    const updateHttpWarning = (url: string) => {
+      const trimmed = url.trim();
+      const nonLoopbackHttp = trimmed.toLowerCase().startsWith("http://") && !isLoopbackUrl(trimmed);
+      httpWarnEl.toggleClass("oeb-hidden", !nonLoopbackHttp);
+      if (nonLoopbackHttp) {
+        httpWarnEl.setText(
+          "Plain HTTP over non-loopback networks relies on payload encryption; use HTTPS and a strong >= 16-character password for untrusted networks."
+        );
+      }
+    };
+    updateHttpWarning(this.plugin.settings.serverUrl);
+
+    urlSetting.addText((text) =>
+      text
+        .setPlaceholder("http://192.168.1.100:8765")
+        .setValue(this.plugin.settings.serverUrl)
+        .onChange((value) => {
+          this.plugin.settings.serverUrl = value.trim();
+          updateHttpWarning(this.plugin.settings.serverUrl);
+          this.scheduleSave();
+        })
+    );
+
+    const pwdSetting = new Setting(containerEl)
+      .setName("Encryption password")
+      .setDesc(
+        `Shared password configured on your Go server (minimum 8 characters; 16+ recommended). This plugin's own ${configDir}/plugins/${pluginId}/data.json is always excluded from backups.`
+      );
+    this.renderPasswordControl(pwdSetting);
+
+    const testSetting = new Setting(containerEl)
+      .setName("Connection and password test")
+      .setDesc("Verify server reachability and mutual password authentication.");
+    this.renderConnectionTestControl(testSetting);
+
     const rateSetting = new Setting(containerEl)
       .setName("Upload rate limit (KB/s)")
       .setDesc("Default 50 KB/s (kilobytes per second). Enter 0 for unlimited, or at least 1 KB/s.");
@@ -224,7 +523,6 @@ export class BackupSettingTab extends PluginSettingTab {
       });
     });
 
-    // Chunk size (KB)
     const chunkSetting = new Setting(containerEl)
       .setName("Chunk size (KB)")
       .setDesc("Size of each encrypted upload chunk (16 to 1024 KB, default 64 KB).");
@@ -259,7 +557,6 @@ export class BackupSettingTab extends PluginSettingTab {
       });
     });
 
-    // Vault Backup Name
     new Setting(containerEl)
       .setName("Remote vault folder name")
       .setDesc(`Optional folder name on the server. Leave blank to use "${this.app.vault.getName()}".`)
@@ -273,7 +570,6 @@ export class BackupSettingTab extends PluginSettingTab {
           })
       );
 
-    // Include config directory
     new Setting(containerEl)
       .setName(`Include configuration folder (${configDir})`)
       .setDesc(
@@ -286,7 +582,6 @@ export class BackupSettingTab extends PluginSettingTab {
         })
       );
 
-    // Ignore patterns
     new Setting(containerEl)
       .setName("Ignore patterns")
       .setDesc("One rule per line (# for comments, trailing / for directories, * and ** wildcards).")
@@ -295,7 +590,7 @@ export class BackupSettingTab extends PluginSettingTab {
           this.pendingIgnoreDraft = null;
           this.plugin.settings.ignorePatterns = getDefaultIgnorePatterns(configDir);
           void this.plugin.savePluginData();
-          this.display();
+          this.renderLegacy();
         })
       );
 
@@ -310,7 +605,6 @@ export class BackupSettingTab extends PluginSettingTab {
         });
       });
 
-    // Allow self-signed TLS
     new Setting(containerEl)
       .setName("Skip TLS certificate verification")
       .setDesc(
@@ -323,68 +617,15 @@ export class BackupSettingTab extends PluginSettingTab {
         })
       );
 
-    // Pending Resume State Section
     const resume = this.plugin.getResumeState();
-    const running = this.plugin.isBackupRunning();
     if (resume && isValidResumeStateSchema(resume)) {
       new Setting(containerEl).setName("Pending resumable backup").setHeading();
-
-      const box = containerEl.createDiv({ cls: "oeb-resume-box" });
-      box.createDiv({
-        text: `Session: ${resume.sessionId.slice(0, 12)}... | Created: ${new Date(resume.createdAt).toLocaleString()}`,
+      const row = new Setting(containerEl).setName("Checkpoint status");
+      this.renderCheckpointRow(row, () => {
+        if (this.isMounted) {
+          this.renderLegacy();
+        }
       });
-      box.createDiv({
-        text: `Archive size: ${formatBytes(resume.totalSize)} | Uploaded chunks: ${resume.uploadedChunks} / ${resume.totalChunks}`,
-      });
-
-      if (running) {
-        new Setting(containerEl)
-          .setName("Backup currently in progress")
-          .setDesc("Wait for the active backup to finish or pause it before modifying checkpoints.")
-          .addButton((btn) =>
-            btn
-              .setButtonText("View progress")
-              .setCta()
-              .onClick(() => {
-                void this.plugin.triggerBackup();
-              })
-          );
-      } else {
-        new Setting(containerEl)
-          .setName("Checkpoint actions")
-          .addButton((btn) =>
-            btn
-              .setButtonText("Resume upload")
-              .setCta()
-              .onClick(() => {
-                void this.plugin.triggerBackup();
-              })
-          )
-          .addButton((btn) => {
-            btn.buttonEl.addClass("mod-warning");
-            return btn.setButtonText("Discard checkpoint").onClick(() => {
-              if (this.isDiscarding || this.plugin.isBackupRunning()) return;
-              this.isDiscarding = true;
-              btn.setDisabled(true);
-              btn.setButtonText("Discarding...");
-              void (async () => {
-                try {
-                  await discardResumableBackup(
-                    this.plugin.settings,
-                    this.plugin,
-                    this.getStagingDir()
-                  );
-                  new Notice("Discarded unfinished backup checkpoint.");
-                } finally {
-                  this.isDiscarding = false;
-                  if (this.isMounted) {
-                    this.display();
-                  }
-                }
-              })();
-            });
-          });
-      }
     }
   }
 }

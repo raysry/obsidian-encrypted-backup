@@ -1,5 +1,6 @@
 import * as http from "node:http";
 import * as https from "node:https";
+import { clearTimeout as nodeClearTimeout, setTimeout as nodeSetTimeout } from "node:timers";
 import {
   CryptoEngine,
   HEADER_CONTENT_SHA256,
@@ -529,7 +530,7 @@ export class BackupClient {
         if (settled) return;
         settled = true;
         if (overallTimer) {
-          globalThis.clearTimeout(overallTimer);
+          nodeClearTimeout(overallTimer);
           overallTimer = null;
         }
         signal?.removeEventListener("abort", onOuterAbort);
@@ -628,7 +629,7 @@ export class BackupClient {
 
       signal?.addEventListener("abort", onOuterAbort, { once: true });
 
-      overallTimer = globalThis.setTimeout(() => {
+      overallTimer = nodeSetTimeout(() => {
         done(() =>
           reject(new BackupClientError("Request exceeded overall timeout.", "ETIMEDOUT", 0, true))
         );

@@ -1,3 +1,5 @@
+import { clearTimeout as nodeClearTimeout, setTimeout as nodeSetTimeout } from "node:timers";
+
 export class AbortError extends Error {
   readonly reason: string;
 
@@ -21,10 +23,10 @@ export function cancellableSleep(ms: number, signal?: AbortSignal): Promise<void
       return;
     }
     const onAbort = () => {
-      globalThis.clearTimeout(timer);
+      nodeClearTimeout(timer);
       reject(new AbortError(String(signal?.reason ?? "aborted")));
     };
-    const timer = globalThis.setTimeout(() => {
+    const timer = nodeSetTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);

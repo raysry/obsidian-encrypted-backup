@@ -22,7 +22,7 @@ In accordance with Obsidian Developer Policies:
 2. **Data Transmitted**: When you manually trigger a backup, the plugin packs and encrypts your local vault files (respecting your ignore patterns and unconditionally excluding this plugin's own `data.json` and `resume.json`) and uploads the encrypted archive to your configured server, where your server decrypts and stores the files as plaintext snapshots on your own disk.
 3. **Local Credential Storage**: Your configured shared password is stored locally in the plugin's `data.json` inside your vault's plugin directory and is strictly excluded from backup archives.
 4. **No Account, Payment, or Telemetry**: Completely free, open-source (MIT), zero analytics, zero tracking.
-5. **Desktop Only**: Uses Node.js filesystem, compression, crypto, and HTTP/HTTPS APIs (`isDesktopOnly: true`).
+5. **Desktop Only & Direct Filesystem Access**: Uses Node.js `fs`, `zlib`, `crypto`, and `http`/`https` APIs (`isDesktopOnly: true`). Direct filesystem access is used strictly for: (a) read-only streaming of the active vault directory (including hidden config files when enabled) without loading multi-gigabyte vaults into RAM, with `lstat`/`realpath`/`O_NOFOLLOW`/`O_NONBLOCK` and `(dev, ino)` hardlink guards so symlinks and secret files cannot escape or leak; and (b) writing temporary compressed staging archives (`0600`) inside a user-private cache directory (`~/.cache/encrypted-backup/` or `%LOCALAPPDATA%\encrypted-backup\`) outside the vault so cloud-sync tools do not sync temporary backup archives.
 
 ---
 
