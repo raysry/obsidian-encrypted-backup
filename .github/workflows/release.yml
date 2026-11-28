@@ -1,4 +1,4 @@
-name: Release Obsidian Plugin
+name: Release Obsidian Plugin & Server
 
 on:
   push:
@@ -17,14 +17,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.mod
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci
 
       - name: Verify manifest version matches tag
         run: |
@@ -34,16 +37,53 @@ jobs:
             exit 1
           fi
 
-      - name: Build and lint plugin
-        run: npm run build && npm run lint
+      - name: Run Go server tests (with race detector)
+        working-directory: server
+        run: go test -v -race ./...
 
-      - name: Attest build provenance for release assets
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build, lint, and test plugin
+        run: npm run build && npm run lint && npm test
+
+      - name: Cross-compile Go server binaries for common platforms
+        run: |
+          mkdir -p dist
+          TARGETS=(
+            "linux amd64"
+            "linux arm64"
+            "darwin arm64"
+            "darwin amd64"
+            "windows amd64"
+            "windows arm64"
+          )
+          for target in "${TARGETS[@]}"; do
+            read -r GOOS GOARCH <<< "$target"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then
+              EXT=".exe"
+            fi
+            OUT="../dist/obsidian-backup-server-${GOOS}-${GOARCH}${EXT}"
+            echo "Building ${OUT}..."
+            (
+              cd server
+              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+                go build -trimpath -ldflags="-s -w -X main.ServerVersion=${GITHUB_REF_NAME}" -o "$OUT" .
+            )
+          done
+          (cd dist && sha256sum obsidian-backup-server-* > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Attest build provenance for all release assets
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             main.js
             manifest.json
             styles.css
+            dist/obsidian-backup-server-*
+            dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -51,9 +91,12 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
           generate_release_notes: true
+          make_latest: true
           files: |
             main.js
             manifest.json
             styles.css
+            dist/obsidian-backup-server-*
+            dist/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

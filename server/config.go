@@ -13,11 +13,13 @@ import (
 )
 
 const (
-	ServerVersion     = "1.0.0"
 	MinPasswordLength = 8
 	// MaxConfigurableMB caps archive/extracted byte limits safely below math.MaxInt64.
 	MaxConfigurableMB = 1024 * 1024 // 1 TiB
 )
+
+// ServerVersion can be overridden at build time via -ldflags "-X main.ServerVersion=...".
+var ServerVersion = "1.0.1"
 
 // Config holds all runtime settings for the backup server.
 type Config struct {

@@ -28,6 +28,12 @@ In accordance with Obsidian Developer Policies:
 
 ## 1. Self-Hosted Go Backup Server
 
+### Pre-built Binaries (Recommended)
+
+Download a pre-compiled static binary for Linux (`amd64` / `arm64`), macOS (`arm64` / `amd64`), or Windows (`amd64` / `arm64`) directly from [GitHub Releases](https://github.com/raysry/obsidian-encrypted-backup/releases) (all binaries include `SHA256SUMS.txt` and GitHub SLSA Build Provenance Attestations).
+
+### Build from Source
+
 Requires **Go 1.24+** (zero external dependencies — 100% Go standard library).
 
 ### Build

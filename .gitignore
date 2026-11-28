@@ -2,6 +2,7 @@
 server/obsidian-backup-server
 server/obsidian-backup-server-*
 server/backups/
+dist/
 
 # Obsidian plugin build & dependencies
 node_modules/

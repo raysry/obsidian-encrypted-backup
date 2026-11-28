@@ -1,0 +1,136 @@
+name: CI & Rolling Server Binaries Release
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-server-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Run Go server tests (with race detector)
+        working-directory: server
+        run: go test -v -race ./...
+
+      - name: Install plugin dependencies
+        run: npm ci
+
+      - name: Build, lint, and run plugin + E2E tests
+        run: npm run build && npm run lint && npm test
+
+      - name: Cross-compile Go server binaries for common platforms
+        env:
+          BUILD_VERSION: main-${{ github.sha }}
+        run: |
+          mkdir -p dist
+          SHORT_SHA="${GITHUB_SHA::7}"
+          VER="main-${SHORT_SHA}"
+          TARGETS=(
+            "linux amd64"
+            "linux arm64"
+            "darwin arm64"
+            "darwin amd64"
+            "windows amd64"
+            "windows arm64"
+          )
+          for target in "${TARGETS[@]}"; do
+            read -r GOOS GOARCH <<< "$target"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then
+              EXT=".exe"
+            fi
+            OUT="../dist/obsidian-backup-server-${GOOS}-${GOARCH}${EXT}"
+            echo "Building ${OUT}..."
+            (
+              cd server
+              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+                go build -trimpath -ldflags="-s -w -X main.ServerVersion=${VER}" -o "$OUT" .
+            )
+          done
+          (cd dist && sha256sum obsidian-backup-server-* > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload build artifacts (PR / workflow archive)
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-binaries-${{ github.sha }}
+          path: dist/*
+          retention-days: 14
+
+      - name: Attest build provenance for server binaries
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/obsidian-backup-server-*
+            dist/SHA256SUMS.txt
+
+      - name: Publish rolling server-latest pre-release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -f server-latest "${GITHUB_SHA}"
+          git push origin -f refs/tags/server-latest
+
+          NOTES=$(cat <<EOF
+          Automated cross-platform Go backup server binaries built from \`main\` (\`${SHORT_SHA}\`).
+
+          ### Included Platforms
+          - Linux x86_64 (\`obsidian-backup-server-linux-amd64\`)
+          - Linux ARM64 (\`obsidian-backup-server-linux-arm64\`)
+          - macOS Apple Silicon (\`obsidian-backup-server-darwin-arm64\`)
+          - macOS Intel (\`obsidian-backup-server-darwin-amd64\`)
+          - Windows x86_64 (\`obsidian-backup-server-windows-amd64.exe\`)
+          - Windows ARM64 (\`obsidian-backup-server-windows-arm64.exe\`)
+          - Checksums (\`SHA256SUMS.txt\`)
+
+          > This rolling pre-release tracks the latest \`main\` server builds without affecting Obsidian Community Plugin semver releases.
+          EOF
+          )
+
+          if gh release view server-latest >/dev/null 2>&1; then
+            gh release edit server-latest \
+              --prerelease \
+              --latest=false \
+              --title "Server Binaries (main @ ${SHORT_SHA})" \
+              --notes "$NOTES"
+            gh release upload server-latest dist/* --clobber
+          else
+            gh release create server-latest dist/* \
+              --prerelease \
+              --latest=false \
+              --title "Server Binaries (main @ ${SHORT_SHA})" \
+              --notes "$NOTES"
+          fi
