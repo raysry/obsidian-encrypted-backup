@@ -1,0 +1,13 @@
+# Go server build & runtime files
+server/obsidian-backup-server
+server/obsidian-backup-server-*
+server/backups/
+
+# Obsidian plugin build & dependencies
+node_modules/
+main.js
+*.js.map
+
+# OS files
+.DS_Store
+Thumbs.db

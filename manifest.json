@@ -1,0 +1,10 @@
+{
+  "id": "encrypted-backup",
+  "name": "Encrypted Backup",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "Back up your vault with end-to-end encryption, rate limiting, and resumable uploads to a self-hosted Go server.",
+  "author": "raysry",
+  "authorUrl": "https://github.com/raysry",
+  "isDesktopOnly": true
+}

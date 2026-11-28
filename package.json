@@ -1,0 +1,22 @@
+{
+  "name": "encrypted-backup",
+  "version": "1.0.0",
+  "description": "Back up your vault with end-to-end encryption, rate limiting, and resumable uploads to a self-hosted Go server.",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "typecheck": "tsc -noEmit -skipLibCheck",
+    "lint": "eslint src/",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "eslint": "^9.20.0",
+    "eslint-plugin-obsidianmd": "latest",
+    "obsidian": "^1.7.2",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.24.0"
+  }
+}
