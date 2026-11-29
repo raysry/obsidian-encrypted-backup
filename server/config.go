@@ -19,7 +19,7 @@ const (
 )
 
 // ServerVersion can be overridden at build time via -ldflags "-X main.ServerVersion=...".
-var ServerVersion = "1.0.1"
+var ServerVersion = "1.0.2"
 
 // Config holds all runtime settings for the backup server.
 type Config struct {

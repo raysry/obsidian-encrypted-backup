@@ -3,6 +3,7 @@ import {
   FileSystemAdapter,
   Notice,
   PluginSettingTab,
+  requireApiVersion,
   Setting,
   type SettingDefinitionItem,
 } from "obsidian";
@@ -41,6 +42,12 @@ export class BackupSettingTab extends PluginSettingTab {
       this.pendingDebounceTimer = null;
       void this.plugin.savePluginData();
     }, 300);
+  }
+
+  private refreshDeclarative(): void {
+    if (requireApiVersion("1.13.0")) {
+      this.update();
+    }
   }
 
   private getStagingDir(): string {
@@ -258,7 +265,7 @@ export class BackupSettingTab extends PluginSettingTab {
                 btn.setButtonText("Reset defaults").onClick(() => {
                   this.plugin.settings.ignorePatterns = getDefaultIgnorePatterns(configDir);
                   void this.plugin.savePluginData().then(() => {
-                    this.update();
+                    this.refreshDeclarative();
                   });
                 })
               );
@@ -278,7 +285,9 @@ export class BackupSettingTab extends PluginSettingTab {
             name: "Checkpoint status",
             searchable: false,
             render: (setting) => {
-              this.renderCheckpointRow(setting, () => this.update());
+              this.renderCheckpointRow(setting, () => {
+                this.refreshDeclarative();
+              });
             },
           },
         ],
